@@ -1,0 +1,27 @@
+name: soxl
+on:
+  schedule:
+    - cron: "*/5 13-21 * * 1-5"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: soxl
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance pandas requests
+      - run: python soxl_check.py
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+      - run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add -A
+          git diff --cached --quiet || (git commit -m update && git push)
