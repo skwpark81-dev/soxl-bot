@@ -1,0 +1,42 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><title>SOXL 알림</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mut:#8b949e;--g:#3fb950;--r:#f85149;--y:#d29922}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;padding-top:max(12px,env(safe-area-inset-top));background:var(--bg);color:var(--tx);font:15px -apple-system,system-ui,sans-serif}
+.card{background:var(--card);border-radius:12px;padding:14px;margin-bottom:10px}
+h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
+.badge{display:inline-block;padding:5px 12px;border-radius:99px;font-weight:700;font-size:14px;margin-top:8px;color:#000}
+.row{display:flex;justify-content:space-between;align-items:center;margin:8px 0}
+.bar{position:relative;height:8px;background:#30363d;border-radius:4px;margin:8px 0 4px}
+.bar b{position:absolute;top:0;width:1px;height:8px;background:#8b949e}
+.bar i{position:absolute;top:-3px;width:5px;height:14px;background:#fff;border-radius:3px}
+.ok{color:var(--g)}.no{color:var(--mut)}.msg{white-space:pre-wrap;font-size:13px;border-top:1px solid #30363d;padding:8px 0}
+</style></head><body><div id="app">불러오는 중…</div>
+<script>
+const S={BUY:["🟢 매수 신호","var(--g)"],WATCH:["👀 관심 · 15분 트리거 대기","var(--y)"],SELL:["🔴 익절/비중축소","var(--r)"],NO_TRADE:["⛔ 4h 하락 · 매수 보류","var(--r)"],WAIT:["⏳ 대기","#8b949e"]};
+const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
+async function load(){
+  const app=document.getElementById("app");
+  try{
+    const d=await (await fetch("data.json?t="+Date.now())).json();
+    const st=S[d.state];
+    app.innerHTML=`
+    <div class="card"><div class="mut">SOXL · 기준봉 ${d.bar_time}</div>
+      <h1>$${d.price}</h1>
+      <span class="badge" style="background:${st[1]}">${st[0]}</span>
+      <div class="mut" style="margin-top:8px">업데이트 ${d.updated} (약 5~10분 주기)</div></div>
+    ${d.tf.map(t=>`<div class="card"><div class="row"><b>${t.name}봉</b><span class="mut">추세 ${t.trend} · 거래량 ${t.rvol??"-"}x</span></div>
+      <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}</div>`).join("")}
+    <div class="card"><b>지지 · 저항</b>
+      <div class="row"><span class="mut">저항(목표)</span><b>${d.levels.res?"$"+d.levels.res:"-"}</b></div>
+      <div class="row"><span class="mut">지지</span><b>${d.levels.sup?"$"+d.levels.sup:"-"}</b></div>
+      <div class="row"><span class="mut">손절 참고</span><b>${d.levels.stop?"$"+d.levels.stop:"-"}</b></div></div>
+    <div class="card"><b>매수 조건 체크</b>${d.checks.map(c=>`<div class="row"><span class="${c[1]?"ok":"no"}">${c[1]?"✔":"✘"} ${c[0]}</span></div>`).join("")}
+      ${d.hot?'<div class="row"><span style="color:var(--r)">🔥 1h 과열/저항 구간</span></div>':""}</div>
+    <div class="card"><b>최근 알림</b>${d.history.length?d.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
+  }catch(e){app.textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
+}
+load();setInterval(load,60000);
+</script></body></html>
