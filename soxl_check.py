@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-SOXL 1시간 리포트 봇 (GitHub Actions 1회 실행형)
-- 데이터: Binance 선물(SOXLUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
+1시간 리포트 봇 (GitHub Actions 1회 실행형) — 환경변수 ASSET=SOXL 또는 ASSET=BTC 로 종목 선택
+- 데이터: Binance 선물(SOXLUSDT/BTCUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
 - 15분/1시간/4시간봉 각각 [매수 / 매도 / 중립] 판정 + ADX 기준 추세 해석 (확정봉 기준)
 - 매시 SEND_MIN분(기본 25분) 이후 첫 실행에서 시간당 1회만 텔레그램 전송 + 실행마다 docs/ 화면 갱신
 종목 추가: 아래 ASSETS에 한 줄 추가
@@ -16,11 +16,12 @@ import pandas as pd
 import requests
 
 # ───────── 종목 / 파라미터 ─────────
-ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대체 티커, stock=미국 주식 시간 적용 여부
+ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대체 티커, stock=미국 주식 시간 적용 여부
     {"name": "SOXL", "cz": "SOXLUSDT", "yf": "SOXL", "stock": True},
-    # {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False},   # 비트코인도 보려면 앞의 # 제거
+    {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False},
 ]
-SEND_MIN = 25      # 매시 이 분(KST) 이후 첫 실행에서 리포트 전송
+ASSETS = [a for a in ALL_ASSETS if a["name"] in os.getenv("ASSET", "SOXL").split(",")]
+SEND_MIN = int(os.getenv("SEND_MIN", "25"))      # 매시 이 분(KST) 이후 첫 실행에서 리포트 전송
 RSI_N, ATR_N, VOL_N, ADX_N = 14, 14, 20, 14
 PIVOT_W = 5        # 스윙 고/저점 좌우 봉 수
 ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
@@ -32,7 +33,8 @@ ADX_STRONG = 25    # ADX가 이 값 이상이면 '강한 추세' → 역추세 �
 TG_TOKEN, TG_CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
 CZ_KEY = os.getenv("COINALYZE_KEY")
 KST = ZoneInfo("Asia/Seoul")
-STATE = "state.json"
+STATE = os.getenv("STATE_FILE", "state.json")
+DOCS = os.getenv("DOCS_DIR", "docs")
 TFS = [("15분", "15m"), ("1시간", "1h"), ("4시간", "4h")]
 SEC = {"15m": 900, "1h": 3600, "4h": 14400}
 ICON = {"BUY": "🟢 매수", "SELL": "🔴 매도", "NEUTRAL": "⚪ 중립", "MIXED": "⚪ 혼조"}
@@ -318,17 +320,17 @@ def main():
     history = state.get("history", [])
     # 시간당 1회: 매시 SEND_MIN분 이후 첫 실행만 전송 (같은 시간대 재실행은 건너뜀)
     if force or (n.minute >= SEND_MIN and state.get("last_slot") != slot):
-        msg = f"⏰ 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
+        msg = f"⏰ {'·'.join(r['name'] for r in results)} 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
         stamp = send(msg)
         history.insert(0, {"t": stamp, "msg": msg})
         if not force:
             state["last_slot"] = slot
     state["history"] = history[:8]
 
-    os.makedirs("docs", exist_ok=True)
-    with open("docs/data.json", "w", encoding="utf-8") as f:
+    os.makedirs(DOCS, exist_ok=True)
+    with open(os.path.join(DOCS, "data.json"), "w", encoding="utf-8") as f:
         json.dump({"updated": now, "assets": results, "history": state["history"]}, f, ensure_ascii=False)
-    with open("docs/index.html", "w", encoding="utf-8") as f:
+    with open(os.path.join(DOCS, "index.html"), "w", encoding="utf-8") as f:
         f.write(PAGE)
     with open(STATE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
