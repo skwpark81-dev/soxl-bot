@@ -1,4 +1,4 @@
-name: soxl
+⁸name: soxl
 on:
   schedule:
     - cron: "3 * * * *"
@@ -19,6 +19,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
+          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
       - run: |
           git config user.name bot
