@@ -141,6 +141,19 @@ def us_open():
 
 
 # ───────── 판정 ─────────
+def adx_view(c, p):
+    """ADX/DI 기준 추세 해석: (BUY|SELL|RANGE, 설명)"""
+    a, up = float(c.adx), float(c.pdi) > float(c.mdi)
+    head = f"ADX {a:.0f}{'↑' if c.adx > p.adx else '↓'} (+DI {c.pdi:.0f}/-DI {c.mdi:.0f})"
+    if a >= ADX_STRONG:
+        return ("BUY", f"{head} 강한 상승추세 → 매수 우위 (눌림목 매수)") if up else \
+               ("SELL", f"{head} 강한 하락추세 → 매도 우위 (반등 시 매도, 매수 보류)")
+    if a >= 20:
+        return ("BUY", f"{head} 상승추세 형성 중 → 매수 약한 우위") if up else \
+               ("SELL", f"{head} 하락추세 형성 중 → 매도 약한 우위")
+    return ("RANGE", f"{head} 횡보 → 지지선 매수 / 저항선 매도")
+
+
 def judge(df):
     """확정봉 df 기준으로 매수/매도/중립 판정"""
     c, p = df.iloc[-1], df.iloc[-2]
@@ -162,7 +175,7 @@ def judge(df):
     sell = raw_sell and c.Close < c.Open and not strong_up  # 음봉 확인 + 강한 상승추세 아님
     verdict = "BUY" if buy else "SELL" if sell else "NEUTRAL"
 
-    why = [f"RSI {c.rsi:.0f}", f"ADX {c.adx:.0f}"]
+    why = [f"RSI {c.rsi:.0f}"]
     if raw_buy and not buy:
         why.append("매수 후보지만 보류(역추세/확인봉 부족)")
     if raw_sell and not sell:
@@ -177,7 +190,9 @@ def judge(df):
         why.append("저항 근접")
     if vol_ok:
         why.append(f"거래량 {c.rvol:.1f}x")
+    bias, atxt = adx_view(c, p)
     return {
+        "adx_bias": bias, "adx_txt": atxt,
         "verdict": verdict, "price": num(price), "rsi": num(c.rsi, 0), "rvol": num(c.rvol, 1),
         "sup": num(s), "res": num(r), "why": " · ".join(why),
         "bar": c.name.astimezone(KST).strftime("%m-%d %H:%M"),
@@ -203,6 +218,7 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 </style></head><body><div id="app">불러오는 중…</div>
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
+const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 async function load(){
   const app=document.getElementById("app");
@@ -212,12 +228,12 @@ async function load(){
     app.innerHTML=`
     <div class="card"><div class="mut">SOXL · ${d.source}</div><h1>$${d.price}</h1>
       <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
-      <div class="mut" style="margin-top:8px">업데이트 ${d.updated} · 1시간마다 갱신 · 확정봉 기준</div></div>
+      <div class="mut" style="margin-top:8px">업데이트 ${d.updated} · 1시간마다 갱신 · 확정봉 기준</div><div class="mut" style="margin-top:4px">${d.adx_sum||""}</div></div>
     ${d.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
       <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
       <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
       <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
-      <div class="mut">${t.why}</div></div>`}).join("")}
+      <div class="mut">${t.why}</div><div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
     <div class="card"><b>최근 리포트</b>${d.history.length?d.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
   }catch(e){app.textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
 }
@@ -250,6 +266,8 @@ def main():
     votes = [t["verdict"] for t in tfs]
     overall = "BUY" if votes.count("BUY") >= 2 else "SELL" if votes.count("SELL") >= 2 else "MIXED"
     price = tfs[0]["price"]
+    nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
+    adx_sum = f"ADX 종합: 매수 우위 {nb}개 · 매도 우위 {ns}개 · 횡보 {nr}개"
     now = dt.datetime.now(KST).strftime("%m-%d %H:%M KST")
 
     history = state.get("history", [])
@@ -259,8 +277,9 @@ def main():
         if not us_open():
             lines.append("🕒 미국장 마감 중 — 거래량이 얇아 신뢰도 낮음")
         lines.append("")
-        lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}" for t in tfs]
-        lines += ["", f"종합: {ICON[overall]}" + ("" if overall != "MIXED" else " (2개 이상 같은 방향일 때만 매수/매도)")]
+        for t in tfs:
+            lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}", f"   ↳ {t['adx_txt']}"]
+        lines += ["", adx_sum, f"종합: {ICON[overall]}" + ("" if overall != "MIXED" else " (2개 이상 같은 방향일 때만 매수/매도)")]
         msg = "\n".join(lines)
         stamp = send(msg)
         history.insert(0, {"t": stamp, "msg": msg})
@@ -269,7 +288,7 @@ def main():
 
     os.makedirs("docs", exist_ok=True)
     with open("docs/data.json", "w", encoding="utf-8") as f:
-        json.dump({"price": price, "source": source, "updated": now, "overall": overall,
+        json.dump({"price": price, "source": source, "updated": now, "overall": overall, "adx_sum": adx_sum,
                    "tf": tfs, "history": state["history"]}, f, ensure_ascii=False)
     with open("docs/index.html", "w", encoding="utf-8") as f:
         f.write(PAGE)
