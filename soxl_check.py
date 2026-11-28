@@ -315,16 +315,21 @@ def main():
     if not results:
         raise SystemExit("모든 종목 데이터 수신 실패")
     n = dt.datetime.now(KST)
-    now, slot = n.strftime("%m-%d %H:%M KST"), n.strftime("%m-%d %H")
+    now = n.strftime("%m-%d %H:%M KST")
+    mark = n.replace(minute=SEND_MIN, second=0, microsecond=0)   # 가장 최근에 지나간 'SEND_MIN분' 기준 시각
+    if n < mark:
+        mark -= dt.timedelta(hours=1)
+    label = mark.strftime("%m-%d %H:%M")
 
     history = state.get("history", [])
-    # 시간당 1회: 매시 SEND_MIN분 이후 첫 실행만 전송 (같은 시간대 재실행은 건너뜀)
-    if force or (n.minute >= SEND_MIN and state.get("last_slot") != slot):
+    # 시간당 1회: 이번 기준시각(매시 SEND_MIN분)의 리포트를 아직 안 보냈으면 전송.
+    # GitHub 실행이 늦어도 '다음 실행'에서 바로 보내고, 같은 기준시각은 다시 보내지 않음
+    if force or state.get("last_mark") != label:
         msg = f"⏰ {'·'.join(r['name'] for r in results)} 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
         stamp = send(msg)
         history.insert(0, {"t": stamp, "msg": msg})
         if not force:
-            state["last_slot"] = slot
+            state["last_mark"] = label
     state["history"] = history[:8]
 
     os.makedirs(DOCS, exist_ok=True)
