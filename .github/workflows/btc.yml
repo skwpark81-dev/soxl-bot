@@ -1,1 +1,36 @@
-
+name: btc
+on:
+  schedule:
+    - cron: "28 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "테스트 (시각·중복 무시하고 바로 전송)"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: btc
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance pandas requests
+      - run: python soxl_check.py
+        env:
+          ASSET: BTC
+          STATE_FILE: state_btc.json
+          DOCS_DIR: docs/btc
+          TG_TOKEN: ${{ secrets.BTC_TG_TOKEN || secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
+          FORCE: ${{ github.event.inputs.test }}
+      - run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add -A
+          git diff --cached --quiet || (git commit -m update-btc && git pull --rebase -q && git push)
