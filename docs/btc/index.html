@@ -1,0 +1,46 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><title>1시간 리포트</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mut:#8b949e;--g:#3fb950;--r:#f85149}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;padding-top:max(12px,env(safe-area-inset-top));background:var(--bg);color:var(--tx);font:15px -apple-system,system-ui,sans-serif}
+.card{background:var(--card);border-radius:12px;padding:14px;margin-bottom:10px}
+h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
+.badge{display:inline-block;padding:5px 12px;border-radius:99px;font-weight:700;font-size:14px;color:#000}
+.row{display:flex;justify-content:space-between;align-items:center;margin:8px 0}
+.bar{position:relative;height:8px;background:#30363d;border-radius:4px;margin:8px 0 4px}
+.bar b{position:absolute;top:0;width:1px;height:8px;background:#8b949e}
+.bar i{position:absolute;top:-3px;width:5px;height:14px;background:#fff;border-radius:3px}
+.msg{white-space:pre-wrap;font-size:13px;border-top:1px solid #30363d;padding:8px 0}
+.tabs{display:flex;gap:8px;margin-bottom:10px}
+.tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
+.tabs button.on{background:#238636;color:#fff}
+</style></head><body><div id="app">불러오는 중…</div>
+<script>
+const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
+const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
+const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
+let D=null,sel=0;
+function render(){
+  const app=document.getElementById("app"),a=D.assets[sel],o=V[a.overall];
+  app.innerHTML=`
+  <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
+  <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
+    <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
+    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
+    <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
+  ${a.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
+    <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
+    <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
+    <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
+    <div class="mut">${t.why}</div>
+    <div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
+  <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
+}
+async function load(){
+  try{D=await (await fetch("data.json?t="+Date.now())).json();render()}
+  catch(e){document.getElementById("app").textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
+}
+load();setInterval(load,60000);
+</script></body></html>
