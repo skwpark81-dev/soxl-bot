@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 SOXL 1시간 리포트 봇 (GitHub Actions 1회 실행형)
-- 데이터: Binance SOXLUSDT 선물(24시간). 막히면(451) Yahoo SOXL로 자동 대체
+- 데이터: Binance SOXLUSDT 선물(24시간)을 Coinalyze API로 수신. 실패하면 Yahoo SOXL로 자동 대체
 - 15분/1시간/4시간봉 각각 [매수 / 매도 / 중립] 판정 (확정봉 기준)
 - 실행 때마다 텔레그램 1회 전송 + docs/ 모바일 화면 갱신
 """
 import datetime as dt
 import json
 import os
+import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -21,11 +22,15 @@ ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
 RVOL_MIN = 1.2     # 거래량 배수 기준
 BUY_RSI = 40       # 최근 6봉 RSI가 이 값 이하로 눌린 뒤 반등하면 매수 후보
 SELL_RSI = 65      # 최근 6봉 RSI가 이 값 이상으로 과열된 뒤 꺾이면 매도 후보
+ADX_N = 14
+ADX_STRONG = 25   # ADX가 이 값 이상이면 '강한 추세' → 역추세 신호 보류
 
 TG_TOKEN, TG_CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
+CZ_KEY = os.getenv("COINALYZE_KEY")
 KST = ZoneInfo("Asia/Seoul")
 STATE = "state.json"
 TFS = [("15분", "15m"), ("1시간", "1h"), ("4시간", "4h")]
+SEC = {"15m": 900, "1h": 3600, "4h": 14400}
 ICON = {"BUY": "🟢 매수", "SELL": "🔴 매도", "NEUTRAL": "⚪ 중립", "MIXED": "⚪ 혼조"}
 
 
@@ -43,11 +48,23 @@ def atr(df, n=ATR_N):
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
 
+def adx(df, n=ADX_N):
+    up, dn = df.High.diff(), -df.Low.diff()
+    pdm = ((up > dn) & (up > 0)) * up
+    mdm = ((dn > up) & (dn > 0)) * dn
+    a = atr(df, n)
+    pdi = 100 * pdm.ewm(alpha=1 / n, adjust=False).mean() / a
+    mdi = 100 * mdm.ewm(alpha=1 / n, adjust=False).mean() / a
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi)
+    return dx.ewm(alpha=1 / n, adjust=False).mean(), pdi, mdi
+
+
 def prep(df):
     df = df.copy()
     df["rsi"] = rsi(df.Close)
     df["atr"] = atr(df)
     df["rvol"] = df.Volume / df.Volume.rolling(VOL_N).mean()
+    df["adx"], df["pdi"], df["mdi"] = adx(df)
     return df
 
 
@@ -67,17 +84,30 @@ def num(x, d=2):
 
 
 # ───────── 데이터 ─────────
-def from_binance():
-    out = {}
-    for _, iv in TFS:
-        r = requests.get("https://fapi.binance.com/fapi/v1/klines",
-                         params={"symbol": SYMBOL, "interval": iv, "limit": 500}, timeout=15)
+CZ = "https://api.coinalyze.net/v1"
+CZ_IV = {"15m": "15min", "1h": "1hour", "4h": "4hour"}
+
+
+def from_coinalyze():
+    if not CZ_KEY:
+        raise RuntimeError("COINALYZE_KEY 없음")
+    h = {"api_key": CZ_KEY}
+    mk = requests.get(f"{CZ}/future-markets", headers=h, timeout=20)
+    mk.raise_for_status()
+    cands = [m["symbol"] for m in mk.json() if m.get("symbol_on_exchange") == SYMBOL]
+    if not cands:
+        raise RuntimeError("Coinalyze에서 SOXLUSDT를 못 찾음")
+    sym = next((x for x in cands if x.endswith(".A")), cands[0])   # .A = Binance
+    now, out = int(time.time()), {}
+    for key, iv in CZ_IV.items():
+        r = requests.get(f"{CZ}/ohlcv-history", headers=h, timeout=20,
+                         params={"symbols": sym, "interval": iv, "from": now - 500 * SEC[key], "to": now})
         r.raise_for_status()
-        df = pd.DataFrame(r.json()).iloc[:, :6]
-        df.columns = ["t", "Open", "High", "Low", "Close", "Volume"]
-        df.index = pd.to_datetime(df.t, unit="ms", utc=True)
-        out[iv] = df.drop(columns="t").astype(float)
-    return out, "Binance SOXLUSDT (24시간)"
+        df = pd.DataFrame(r.json()[0]["history"]).rename(
+            columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+        df.index = pd.to_datetime(df.t, unit="s", utc=True)
+        out[key] = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+    return out, f"Binance SOXLUSDT via Coinalyze ({sym})"
 
 
 def from_yahoo():
@@ -92,10 +122,22 @@ def from_yahoo():
 
 def load():
     try:
-        return from_binance()
+        return from_coinalyze()
     except Exception as e:
-        print("Binance 실패 → Yahoo로 대체:", e, flush=True)
-        return from_yahoo()
+        print("Coinalyze 실패 → Yahoo로 대체:", e, flush=True)
+        data, src = from_yahoo()
+        return data, f"{src} ← Coinalyze 실패: {str(e)[:80]}"
+
+
+def closed(df, key):
+    """진행 중인 마지막 봉이면 제외"""
+    end = df.index[-1] + pd.Timedelta(seconds=SEC[key])
+    return df.iloc[:-1] if end > pd.Timestamp.now(tz="UTC") else df
+
+
+def us_open():
+    n = dt.datetime.now(ZoneInfo("America/New_York"))
+    return n.weekday() < 5 and dt.time(9, 30) <= n.time() <= dt.time(16, 0)
 
 
 # ───────── 판정 ─────────
@@ -112,11 +154,19 @@ def judge(df):
     vol_ok = bool(c.rvol >= RVOL_MIN)
     rmin, rmax = df.rsi.iloc[-6:].min(), df.rsi.iloc[-6:].max()
 
-    buy = rmin <= BUY_RSI and c.rsi > p.rsi and c.rsi < 55 and (near_sup or vol_ok)
-    sell = rmax >= SELL_RSI and c.rsi < p.rsi and c.rsi > 45 and (near_res or vol_ok)
+    raw_buy = rmin <= BUY_RSI and c.rsi > p.rsi and c.rsi < 55 and (near_sup or vol_ok)
+    raw_sell = rmax >= SELL_RSI and c.rsi < p.rsi and c.rsi > 45 and (near_res or vol_ok)
+    strong_dn = c.adx >= ADX_STRONG and c.mdi > c.pdi    # 강한 하락추세
+    strong_up = c.adx >= ADX_STRONG and c.pdi > c.mdi    # 강한 상승추세
+    buy = raw_buy and c.Close > c.Open and not strong_dn   # 양봉 확인 + 강한 하락추세 아님
+    sell = raw_sell and c.Close < c.Open and not strong_up  # 음봉 확인 + 강한 상승추세 아님
     verdict = "BUY" if buy else "SELL" if sell else "NEUTRAL"
 
-    why = [f"RSI {c.rsi:.0f}"]
+    why = [f"RSI {c.rsi:.0f}", f"ADX {c.adx:.0f}"]
+    if raw_buy and not buy:
+        why.append("매수 후보지만 보류(역추세/확인봉 부족)")
+    if raw_sell and not sell:
+        why.append("매도 후보지만 보류(역추세/확인봉 부족)")
     if verdict == "BUY":
         why.append("저점 후 반등")
     if verdict == "SELL":
@@ -195,7 +245,7 @@ def main():
 
     tfs = []
     for name, key in TFS:
-        df = prep(data[key]).iloc[:-1]      # 마지막(진행 중) 봉 제외
+        df = closed(prep(data[key]), key)   # 진행 중인 봉 제외
         tfs.append({"name": name, **judge(df)})
     votes = [t["verdict"] for t in tfs]
     overall = "BUY" if votes.count("BUY") >= 2 else "SELL" if votes.count("SELL") >= 2 else "MIXED"
@@ -205,7 +255,10 @@ def main():
     history = state.get("history", [])
     key = tfs[1]["bar"]                      # 마지막 확정 1시간봉 시각 = 시간당 1회 전송 키
     if force or state.get("last_key") != key:
-        lines = [f"⏰ SOXL 1시간 리포트 ({now})", f"가격 ${price} · {source}", ""]
+        lines = [f"⏰ SOXL 1시간 리포트 ({now})", f"가격 ${price} · {source}"]
+        if not us_open():
+            lines.append("🕒 미국장 마감 중 — 거래량이 얇아 신뢰도 낮음")
+        lines.append("")
         lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}" for t in tfs]
         lines += ["", f"종합: {ICON[overall]}" + ("" if overall != "MIXED" else " (2개 이상 같은 방향일 때만 매수/매도)")]
         msg = "\n".join(lines)
