@@ -1,8 +1,13 @@
 name: soxl
 on:
   schedule:
-    - cron: "3 * * * *"
+    - cron: "31 * * * *"
   workflow_dispatch:
+    inputs:
+      test:
+        description: "테스트 (시각·중복 무시하고 바로 전송)"
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency: soxl
@@ -20,7 +25,7 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
-          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+          FORCE: ${{ github.event.inputs.test }}
       - run: |
           git config user.name bot
           git config user.email bot@users.noreply.github.com
