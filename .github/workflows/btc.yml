@@ -1,7 +1,7 @@
 name: btc
 on:
   schedule:
-    - cron: "28 * * * *"
+    - cron: "3,18,33 * * * *"
   workflow_dispatch:
     inputs:
       test:
