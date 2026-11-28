@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 SOXL 1시간 리포트 봇 (GitHub Actions 1회 실행형)
-- 데이터: Binance SOXLUSDT 선물(24시간)을 Coinalyze API로 수신. 실패하면 Yahoo SOXL로 자동 대체
-- 15분/1시간/4시간봉 각각 [매수 / 매도 / 중립] 판정 (확정봉 기준)
-- 실행 때마다 텔레그램 1회 전송 + docs/ 모바일 화면 갱신
+- 데이터: Binance 선물(SOXLUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
+- 15분/1시간/4시간봉 각각 [매수 / 매도 / 중립] 판정 + ADX 기준 추세 해석 (확정봉 기준)
+- 매시 SEND_MIN분(기본 25분) 이후 첫 실행에서 시간당 1회만 텔레그램 전송 + 실행마다 docs/ 화면 갱신
+종목 추가: 아래 ASSETS에 한 줄 추가
 """
 import datetime as dt
 import json
@@ -14,16 +15,19 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
-# ───────── 파라미터 ─────────
-SYMBOL = "SOXLUSDT"
-RSI_N, EMA_FAST, EMA_SLOW, ATR_N, VOL_N = 14, 20, 50, 14, 20
+# ───────── 종목 / 파라미터 ─────────
+ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대체 티커, stock=미국 주식 시간 적용 여부
+    {"name": "SOXL", "cz": "SOXLUSDT", "yf": "SOXL", "stock": True},
+    # {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False},   # 비트코인도 보려면 앞의 # 제거
+]
+SEND_MIN = 25      # 매시 이 분(KST) 이후 첫 실행에서 리포트 전송
+RSI_N, ATR_N, VOL_N, ADX_N = 14, 14, 20, 14
 PIVOT_W = 5        # 스윙 고/저점 좌우 봉 수
 ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
 RVOL_MIN = 1.2     # 거래량 배수 기준
 BUY_RSI = 40       # 최근 6봉 RSI가 이 값 이하로 눌린 뒤 반등하면 매수 후보
 SELL_RSI = 65      # 최근 6봉 RSI가 이 값 이상으로 과열된 뒤 꺾이면 매도 후보
-ADX_N = 14
-ADX_STRONG = 25   # ADX가 이 값 이상이면 '강한 추세' → 역추세 신호 보류
+ADX_STRONG = 25    # ADX가 이 값 이상이면 '강한 추세' → 역추세 신호 보류
 
 TG_TOKEN, TG_CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
 CZ_KEY = os.getenv("COINALYZE_KEY")
@@ -89,44 +93,62 @@ CZ_IV = {"15m": "15min", "1h": "1hour", "4h": "4hour"}
 
 
 def from_coinalyze():
+    """{종목명: (타임프레임별 DataFrame, 출처)}"""
     if not CZ_KEY:
         raise RuntimeError("COINALYZE_KEY 없음")
     h = {"api_key": CZ_KEY}
     mk = requests.get(f"{CZ}/future-markets", headers=h, timeout=20)
     mk.raise_for_status()
-    cands = [m["symbol"] for m in mk.json() if m.get("symbol_on_exchange") == SYMBOL]
-    if not cands:
-        raise RuntimeError("Coinalyze에서 SOXLUSDT를 못 찾음")
-    sym = next((x for x in cands if x.endswith(".A")), cands[0])   # .A = Binance
-    now, out = int(time.time()), {}
+    markets = mk.json()
+    names = {m["symbol"] for m in markets}
+    syms = {}
+    for a in ASSETS:
+        sym = f"{a['cz']}_PERP.A"                      # .A = Binance 무기한 선물
+        if sym not in names:
+            c = [m["symbol"] for m in markets if m.get("symbol_on_exchange") == a["cz"]]
+            sym = next((x for x in c if x.endswith(".A")), c[0] if c else None)
+        if not sym:
+            raise RuntimeError(f"Coinalyze에서 {a['cz']}를 못 찾음")
+        syms[a["name"]] = sym
+    now, frames = int(time.time()), {n: {} for n in syms}
     for key, iv in CZ_IV.items():
         r = requests.get(f"{CZ}/ohlcv-history", headers=h, timeout=20,
-                         params={"symbols": sym, "interval": iv, "from": now - 500 * SEC[key], "to": now})
+                         params={"symbols": ",".join(syms.values()), "interval": iv,
+                                 "from": now - 500 * SEC[key], "to": now})
         r.raise_for_status()
-        df = pd.DataFrame(r.json()[0]["history"]).rename(
-            columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
-        df.index = pd.to_datetime(df.t, unit="s", utc=True)
-        out[key] = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
-    return out, f"Binance SOXLUSDT via Coinalyze ({sym})"
+        by_sym = {x["symbol"]: x["history"] for x in r.json()}
+        for n, sym in syms.items():
+            df = pd.DataFrame(by_sym[sym]).rename(
+                columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+            df.index = pd.to_datetime(df.t, unit="s", utc=True)
+            frames[n][key] = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+    return {n: (frames[n], f"Binance {a['cz']} via Coinalyze")
+            for a in ASSETS for n in [a["name"]]}
 
 
-def from_yahoo():
+def from_yahoo(a):
     import yfinance as yf
-    t = yf.Ticker("SOXL")
-    m15 = t.history(period="30d", interval="15m", prepost=True)
-    h1 = t.history(period="180d", interval="1h", prepost=True)
+    t = yf.Ticker(a["yf"])
+    m15 = t.history(period="30d", interval="15m", prepost=a["stock"])
+    h1 = t.history(period="180d", interval="1h", prepost=a["stock"])
     h4 = h1.resample("4h").agg(
         {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
-    return {"15m": m15, "1h": h1, "4h": h4}, "Yahoo SOXL (프리·애프터 포함, 미국 20~04시 제외)"
+    return {"15m": m15, "1h": h1, "4h": h4}, f"Yahoo {a['yf']}"
 
 
-def load():
+def load_all():
     try:
         return from_coinalyze()
     except Exception as e:
         print("Coinalyze 실패 → Yahoo로 대체:", e, flush=True)
-        data, src = from_yahoo()
-        return data, f"{src} ← Coinalyze 실패: {str(e)[:80]}"
+        note, out = f" ← Coinalyze 실패: {str(e)[:80]}", {}
+        for a in ASSETS:
+            try:
+                fr, src = from_yahoo(a)
+                out[a["name"]] = (fr, src + note)
+            except Exception as e2:
+                print(a["name"], "Yahoo도 실패:", e2, flush=True)
+        return out
 
 
 def closed(df, key):
@@ -169,10 +191,10 @@ def judge(df):
 
     raw_buy = rmin <= BUY_RSI and c.rsi > p.rsi and c.rsi < 55 and (near_sup or vol_ok)
     raw_sell = rmax >= SELL_RSI and c.rsi < p.rsi and c.rsi > 45 and (near_res or vol_ok)
-    strong_dn = c.adx >= ADX_STRONG and c.mdi > c.pdi    # 강한 하락추세
-    strong_up = c.adx >= ADX_STRONG and c.pdi > c.mdi    # 강한 상승추세
-    buy = raw_buy and c.Close > c.Open and not strong_dn   # 양봉 확인 + 강한 하락추세 아님
-    sell = raw_sell and c.Close < c.Open and not strong_up  # 음봉 확인 + 강한 상승추세 아님
+    strong_dn = c.adx >= ADX_STRONG and c.mdi > c.pdi
+    strong_up = c.adx >= ADX_STRONG and c.pdi > c.mdi
+    buy = raw_buy and c.Close > c.Open and not strong_dn     # 양봉 확인 + 강한 하락추세 아님
+    sell = raw_sell and c.Close < c.Open and not strong_up   # 음봉 확인 + 강한 상승추세 아님
     verdict = "BUY" if buy else "SELL" if sell else "NEUTRAL"
 
     why = [f"RSI {c.rsi:.0f}"]
@@ -199,10 +221,32 @@ def judge(df):
     }
 
 
+def analyze(a, frames, source):
+    tfs = [{"name": n, **judge(closed(prep(frames[k]), k))} for n, k in TFS]
+    votes = [t["verdict"] for t in tfs]
+    overall = "BUY" if votes.count("BUY") >= 2 else "SELL" if votes.count("SELL") >= 2 else "MIXED"
+    nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
+    return {"name": a["name"], "stock": a["stock"], "price": tfs[0]["price"], "source": source,
+            "overall": overall, "tf": tfs,
+            "adx_sum": f"ADX 종합: 매수 우위 {nb}개 · 매도 우위 {ns}개 · 횡보 {nr}개"}
+
+
+def report(r):
+    lines = [f"━━ {r['name']} ━━", f"가격 ${r['price']:,} · {r['source']}"]
+    if r["stock"] and not us_open():
+        lines.append("🕒 미국장 마감 중 — 거래량이 얇아 신뢰도 낮음")
+    lines.append("")
+    for t in r["tf"]:
+        lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}", f"   ↳ {t['adx_txt']}"]
+    lines += ["", r["adx_sum"],
+              f"종합: {ICON[r['overall']]}" + (" (2개 이상 같은 방향일 때만 매수/매도)" if r["overall"] == "MIXED" else "")]
+    return "\n".join(lines)
+
+
 # ───────── 모바일 화면 (docs/index.html) ─────────
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes"><title>SOXL 리포트</title>
+<meta name="apple-mobile-web-app-capable" content="yes"><title>1시간 리포트</title>
 <style>
 :root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mut:#8b949e;--g:#3fb950;--r:#f85149}
 *{box-sizing:border-box}
@@ -215,27 +259,34 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 .bar b{position:absolute;top:0;width:1px;height:8px;background:#8b949e}
 .bar i{position:absolute;top:-3px;width:5px;height:14px;background:#fff;border-radius:3px}
 .msg{white-space:pre-wrap;font-size:13px;border-top:1px solid #30363d;padding:8px 0}
+.tabs{display:flex;gap:8px;margin-bottom:10px}
+.tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
+.tabs button.on{background:#238636;color:#fff}
 </style></head><body><div id="app">불러오는 중…</div>
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
 const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
+let D=null,sel=0;
+function render(){
+  const app=document.getElementById("app"),a=D.assets[sel],o=V[a.overall];
+  app.innerHTML=`
+  <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
+  <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
+    <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
+    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
+    <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
+  ${a.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
+    <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
+    <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
+    <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
+    <div class="mut">${t.why}</div>
+    <div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
+  <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
+}
 async function load(){
-  const app=document.getElementById("app");
-  try{
-    const d=await (await fetch("data.json?t="+Date.now())).json();
-    const o=V[d.overall];
-    app.innerHTML=`
-    <div class="card"><div class="mut">SOXL · ${d.source}</div><h1>$${d.price}</h1>
-      <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
-      <div class="mut" style="margin-top:8px">업데이트 ${d.updated} · 1시간마다 갱신 · 확정봉 기준</div><div class="mut" style="margin-top:4px">${d.adx_sum||""}</div></div>
-    ${d.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
-      <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
-      <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
-      <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
-      <div class="mut">${t.why}</div><div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
-    <div class="card"><b>최근 리포트</b>${d.history.length?d.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
-  }catch(e){app.textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
+  try{D=await (await fetch("data.json?t="+Date.now())).json();render()}
+  catch(e){document.getElementById("app").textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
 }
 load();setInterval(load,60000);
 </script></body></html>"""
@@ -255,41 +306,28 @@ def send(msg):
 
 
 def main():
-    force = os.getenv("FORCE") == "true"   # 수동 실행이면 같은 시간대에도 다시 전송
+    force = os.getenv("FORCE") == "true"   # 수동 실행에서 test 체크 → 시각·중복 무시하고 즉시 전송
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
-    data, source = load()
-
-    tfs = []
-    for name, key in TFS:
-        df = closed(prep(data[key]), key)   # 진행 중인 봉 제외
-        tfs.append({"name": name, **judge(df)})
-    votes = [t["verdict"] for t in tfs]
-    overall = "BUY" if votes.count("BUY") >= 2 else "SELL" if votes.count("SELL") >= 2 else "MIXED"
-    price = tfs[0]["price"]
-    nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
-    adx_sum = f"ADX 종합: 매수 우위 {nb}개 · 매도 우위 {ns}개 · 횡보 {nr}개"
-    now = dt.datetime.now(KST).strftime("%m-%d %H:%M KST")
+    data = load_all()
+    results = [analyze(a, *data[a["name"]]) for a in ASSETS if a["name"] in data]
+    if not results:
+        raise SystemExit("모든 종목 데이터 수신 실패")
+    n = dt.datetime.now(KST)
+    now, slot = n.strftime("%m-%d %H:%M KST"), n.strftime("%m-%d %H")
 
     history = state.get("history", [])
-    key = tfs[1]["bar"]                      # 마지막 확정 1시간봉 시각 = 시간당 1회 전송 키
-    if force or state.get("last_key") != key:
-        lines = [f"⏰ SOXL 1시간 리포트 ({now})", f"가격 ${price} · {source}"]
-        if not us_open():
-            lines.append("🕒 미국장 마감 중 — 거래량이 얇아 신뢰도 낮음")
-        lines.append("")
-        for t in tfs:
-            lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}", f"   ↳ {t['adx_txt']}"]
-        lines += ["", adx_sum, f"종합: {ICON[overall]}" + ("" if overall != "MIXED" else " (2개 이상 같은 방향일 때만 매수/매도)")]
-        msg = "\n".join(lines)
+    # 시간당 1회: 매시 SEND_MIN분 이후 첫 실행만 전송 (같은 시간대 재실행은 건너뜀)
+    if force or (n.minute >= SEND_MIN and state.get("last_slot") != slot):
+        msg = f"⏰ 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
         stamp = send(msg)
         history.insert(0, {"t": stamp, "msg": msg})
-        state["last_key"] = key
-    state["history"] = history[:12]
+        if not force:
+            state["last_slot"] = slot
+    state["history"] = history[:8]
 
     os.makedirs("docs", exist_ok=True)
     with open("docs/data.json", "w", encoding="utf-8") as f:
-        json.dump({"price": price, "source": source, "updated": now, "overall": overall, "adx_sum": adx_sum,
-                   "tf": tfs, "history": state["history"]}, f, ensure_ascii=False)
+        json.dump({"updated": now, "assets": results, "history": state["history"]}, f, ensure_ascii=False)
     with open("docs/index.html", "w", encoding="utf-8") as f:
         f.write(PAGE)
     with open(STATE, "w", encoding="utf-8") as f:
