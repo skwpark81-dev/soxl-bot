@@ -1,4 +1,4 @@
-⁸name: soxl
+name: soxl
 on:
   schedule:
     - cron: "3 * * * *"
