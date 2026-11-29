@@ -2,7 +2,7 @@
 """
 1시간 리포트 봇 (GitHub Actions 1회 실행형) — 환경변수 ASSET=SOXL 또는 ASSET=BTC 로 종목 선택
 - 데이터: Binance 선물(SOXLUSDT/BTCUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
-- 15분/1시간/4시간봉 각각 [매수 / 매도 / 중립] 판정 + ADX 기준 추세 해석 (확정봉 기준)
+- 15분/1시간/4시간/일봉/주봉 각각 [매수 / 매도 / 중립] 판정 + ADX 기준 추세 해석 (확정봉 기준)
 - 매시 SEND_MIN분(기본 25분) 이후 첫 실행에서 시간당 1회만 텔레그램 전송 + 실행마다 docs/ 화면 갱신
 종목 추가: 아래 ASSETS에 한 줄 추가
 """
@@ -35,8 +35,10 @@ CZ_KEY = os.getenv("COINALYZE_KEY")
 KST = ZoneInfo("Asia/Seoul")
 STATE = os.getenv("STATE_FILE", "state.json")
 DOCS = os.getenv("DOCS_DIR", "docs")
-TFS = [("15분", "15m"), ("1시간", "1h"), ("4시간", "4h")]
-SEC = {"15m": 900, "1h": 3600, "4h": 14400}
+TFS = [("15분", "15m"), ("1시간", "1h"), ("4시간", "4h"), ("일봉", "1d"), ("주봉", "1w")]
+SEC = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+MIN_BARS = 40      # 이 개수보다 봉이 적은 시간대는 지표가 불안정해서 제외
 ICON = {"BUY": "🟢 매수", "SELL": "🔴 매도", "NEUTRAL": "⚪ 중립", "MIXED": "⚪ 혼조"}
 
 
@@ -91,7 +93,7 @@ def num(x, d=2):
 
 # ───────── 데이터 ─────────
 CZ = "https://api.coinalyze.net/v1"
-CZ_IV = {"15m": "15min", "1h": "1hour", "4h": "4hour"}
+CZ_IV = {"15m": "15min", "1h": "1hour", "4h": "4hour", "1d": "daily"}   # 주봉은 일봉을 묶어서 생성
 
 
 def from_coinalyze():
@@ -116,14 +118,16 @@ def from_coinalyze():
     for key, iv in CZ_IV.items():
         r = requests.get(f"{CZ}/ohlcv-history", headers=h, timeout=20,
                          params={"symbols": ",".join(syms.values()), "interval": iv,
-                                 "from": now - 500 * SEC[key], "to": now})
+                                 "from": now - (1600 if key == "1d" else 500) * SEC[key], "to": now})
         r.raise_for_status()
         by_sym = {x["symbol"]: x["history"] for x in r.json()}
         for n, sym in syms.items():
             df = pd.DataFrame(by_sym[sym]).rename(
                 columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
             df.index = pd.to_datetime(df.t, unit="s", utc=True)
-            frames[n][key] = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+            df = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+            # 상장 기간이 짧아 일봉이 부족하면(주봉 지표 불가) 야후 장기 일봉으로 대체
+            frames[n][key] = None if (key == "1d" and len(df) < 300) else df
     return {n: (frames[n], f"Binance {a['cz']} via Coinalyze")
             for a in ASSETS for n in [a["name"]]}
 
@@ -133,21 +137,42 @@ def from_yahoo(a):
     t = yf.Ticker(a["yf"])
     m15 = t.history(period="30d", interval="15m", prepost=a["stock"])
     h1 = t.history(period="180d", interval="1h", prepost=a["stock"])
-    h4 = h1.resample("4h").agg(
-        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
-    return {"15m": m15, "1h": h1, "4h": h4}, f"Yahoo {a['yf']}"
+    h4 = h1.resample("4h").agg(AGG).dropna()
+    d1 = t.history(period="10y", interval="1d")
+    return {"15m": m15, "1h": h1, "4h": h4, "1d": d1}, f"Yahoo {a['yf']}"
+
+
+def weekly(d1):
+    """일봉 → 주봉 (월요일 시작)"""
+    return d1.resample("W-MON", label="left", closed="left").agg(AGG).dropna()
+
+
+def finish(a, fr, src):
+    """일봉이 없으면 야후로 채우고, 일봉으로 주봉 생성"""
+    if fr.get("1d") is None:
+        try:
+            import yfinance as yf
+            fr["1d"] = yf.Ticker(a["yf"]).history(period="10y", interval="1d")
+            src += f" · 일·주봉은 Yahoo {a['yf']}"
+        except Exception as e:
+            print("일봉 수신 실패:", e, flush=True)
+            fr.pop("1d", None)
+    if fr.get("1d") is not None:
+        fr["1w"] = weekly(fr["1d"])
+    return fr, src
 
 
 def load_all():
     try:
-        return from_coinalyze()
+        out = from_coinalyze()
+        return {a["name"]: finish(a, *out[a["name"]]) for a in ASSETS}
     except Exception as e:
         print("Coinalyze 실패 → Yahoo로 대체:", e, flush=True)
         note, out = f" ← Coinalyze 실패: {str(e)[:80]}", {}
         for a in ASSETS:
             try:
                 fr, src = from_yahoo(a)
-                out[a["name"]] = (fr, src + note)
+                out[a["name"]] = finish(a, fr, src + note)
             except Exception as e2:
                 print(a["name"], "Yahoo도 실패:", e2, flush=True)
         return out
@@ -224,12 +249,18 @@ def judge(df):
 
 
 def analyze(a, frames, source):
-    tfs = [{"name": n, **judge(closed(prep(frames[k]), k))} for n, k in TFS]
+    tfs = []
+    for n, k in TFS:
+        df = frames.get(k)
+        if df is None or len(df) < MIN_BARS:
+            continue
+        tfs.append({"name": n, **judge(closed(prep(df), k))})
     votes = [t["verdict"] for t in tfs]
-    overall = "BUY" if votes.count("BUY") >= 2 else "SELL" if votes.count("SELL") >= 2 else "MIXED"
+    need = len(tfs) // 2 + 1                      # 과반이 같은 방향일 때만 종합 매수/매도
+    overall = "BUY" if votes.count("BUY") >= need else "SELL" if votes.count("SELL") >= need else "MIXED"
     nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
     return {"name": a["name"], "stock": a["stock"], "price": tfs[0]["price"], "source": source,
-            "overall": overall, "tf": tfs,
+            "overall": overall, "need": need, "tf": tfs,
             "adx_sum": f"ADX 종합: 매수 우위 {nb}개 · 매도 우위 {ns}개 · 횡보 {nr}개"}
 
 
@@ -241,7 +272,7 @@ def report(r):
     for t in r["tf"]:
         lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}", f"   ↳ {t['adx_txt']}"]
     lines += ["", r["adx_sum"],
-              f"종합: {ICON[r['overall']]}" + (" (2개 이상 같은 방향일 때만 매수/매도)" if r["overall"] == "MIXED" else "")]
+              f"종합: {ICON[r['overall']]}" + (f" ({r['need']}개 이상 같은 방향일 때만 매수/매도)" if r["overall"] == "MIXED" else "")]
     return "\n".join(lines)
 
 
