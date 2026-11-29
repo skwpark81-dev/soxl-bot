@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import os
 import time
+from html import escape as esc
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -28,6 +29,7 @@ ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
 RVOL_MIN = 1.2     # 거래량 배수 기준
 BUY_RSI = 40       # 최근 6봉 RSI가 이 값 이하로 눌린 뒤 반등하면 매수 후보
 SELL_RSI = 65      # 최근 6봉 RSI가 이 값 이상으로 과열된 뒤 꺾이면 매도 후보
+MA_LENS = (20, 50, 200)   # 이동평균(EMA) 지지/저항에 쓸 기간
 ADX_STRONG = 25    # ADX가 이 값 이상이면 '강한 추세' → 역추세 신호 보류
 
 TG_TOKEN, TG_CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
@@ -73,6 +75,8 @@ def prep(df):
     df["atr"] = atr(df)
     df["rvol"] = df.Volume / df.Volume.rolling(VOL_N).mean()
     df["adx"], df["pdi"], df["mdi"] = adx(df)
+    for n in MA_LENS:
+        df[f"ema{n}"] = df.Close.ewm(span=n, adjust=False).mean()
     return df
 
 
@@ -210,6 +214,13 @@ def judge(df):
     sup, res = swing_levels(df.iloc[:-1])
     s = max([x for x in sup if x < price], default=None)
     r = min([x for x in res if x > price], default=None)
+    s_tag = r_tag = "SW"                                   # SW=스윙 고저, E20/E50/E200=이동평균
+    ma_s = max(((float(c[f"ema{n}"]), f"E{n}") for n in MA_LENS if c[f"ema{n}"] < price), default=None)
+    ma_r = min(((float(c[f"ema{n}"]), f"E{n}") for n in MA_LENS if c[f"ema{n}"] > price), default=None)
+    if ma_s and (s is None or ma_s[0] > s):
+        s, s_tag = ma_s
+    if ma_r and (r is None or ma_r[0] < r):
+        r, r_tag = ma_r
     tol = ZONE_ATR * float(c.atr)
     near_sup = s is not None and price - s <= tol
     near_res = r is not None and r - price <= tol
@@ -240,8 +251,11 @@ def judge(df):
     if vol_ok:
         why.append(f"거래량 {c.rvol:.1f}x")
     bias, atxt = adx_view(c, p)
+    a_ = float(c.adx)
+    adx_cell = f"{a_:.0f}{'R' if a_ < 20 else 'U' if c.pdi > c.mdi else 'D'}{'+' if a_ >= ADX_STRONG else ''}"
     return {
-        "adx_bias": bias, "adx_txt": atxt,
+        "adx_bias": bias, "adx_txt": atxt, "adx_cell": adx_cell, "reason": " · ".join(why[1:]),
+        "sup_tag": s_tag if s else "", "res_tag": r_tag if r else "",
         "verdict": verdict, "price": num(price), "rsi": num(c.rsi, 0), "rvol": num(c.rvol, 1),
         "sup": num(s), "res": num(r), "why": " · ".join(why),
         "bar": c.name.astimezone(KST).strftime("%m-%d %H:%M"),
@@ -254,26 +268,46 @@ def analyze(a, frames, source):
         df = frames.get(k)
         if df is None or len(df) < MIN_BARS:
             continue
-        tfs.append({"name": n, **judge(closed(prep(df), k))})
+        tfs.append({"name": n, "key": k, **judge(closed(prep(df), k))})
     votes = [t["verdict"] for t in tfs]
     need = len(tfs) // 2 + 1                      # 과반이 같은 방향일 때만 종합 매수/매도
     overall = "BUY" if votes.count("BUY") >= need else "SELL" if votes.count("SELL") >= need else "MIXED"
     nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
     return {"name": a["name"], "stock": a["stock"], "price": tfs[0]["price"], "source": source,
             "overall": overall, "need": need, "tf": tfs,
-            "adx_sum": f"ADX 종합: 매수 우위 {nb}개 · 매도 우위 {ns}개 · 횡보 {nr}개"}
+            "adx_sum": f"ADX 우위: 매수 {nb} · 매도 {ns} · 횡보 {nr}"}
+
+
+def fp(p):
+    return "-" if p is None else (f"{p:.0f}" if p >= 1000 else f"{p:.1f}" if p >= 100 else f"{p:.2f}")
+
+
+def table(r):
+    """고정폭(영문/숫자만) 표 — 텔레그램 <pre>에서 줄이 맞도록"""
+    rows = [f"{'TF':<3} {'SIG':<4} {'RSI':>3} {'ADX':<4} {'SUP':<9} {'RES':<9}"]
+    for t in r["tf"]:
+        sig = {"BUY": "BUY", "SELL": "SELL"}.get(t["verdict"], "--")
+        rs = "-" if t["rsi"] is None else str(int(t["rsi"]))
+        sup = fp(t["sup"]) + t["sup_tag"] if t["sup"] else "-"
+        res = fp(t["res"]) + t["res_tag"] if t["res"] else "-"
+        rows.append(f"{t['key']:<3} {sig:<4} {rs:>3} {t['adx_cell']:<4} {sup:<9} {res:<9}".rstrip())
+    return "\n".join(rows)
 
 
 def report(r):
-    lines = [f"━━ {r['name']} ━━", f"가격 ${r['price']:,} · {r['source']}"]
+    head = [f"━━ {r['name']} ━━ ${fp(r['price'])}", f"출처: {r['source']}"]
     if r["stock"] and not us_open():
-        lines.append("🕒 미국장 마감 중 — 거래량이 얇아 신뢰도 낮음")
-    lines.append("")
-    for t in r["tf"]:
-        lines += [f"{t['name']}: {ICON[t['verdict']]} — {t['why']}", f"   ↳ {t['adx_txt']}"]
-    lines += ["", r["adx_sum"],
-              f"종합: {ICON[r['overall']]}" + (f" ({r['need']}개 이상 같은 방향일 때만 매수/매도)" if r["overall"] == "MIXED" else "")]
-    return "\n".join(lines)
+        head.append("🕒 미국장 마감 중 — 거래량 얇아 신뢰도 낮음")
+    notes = [f"{ICON[t['verdict']]} {t['name']}: {t['reason']}" for t in r["tf"]
+             if t["verdict"] != "NEUTRAL" or "보류" in t["reason"]]
+    final = f"종합: {ICON[r['overall']]}" + (f" · 과반({r['need']}개↑) 일치 시 매수/매도" if r["overall"] == "MIXED" else "")
+    parts = ["\n".join(esc(x) for x in head),
+             "<pre>" + esc(table(r)) + "</pre>",
+             esc("ADX U상승·D하락·R횡보(+는 25↑ 강한추세) · SUP/RES의 E=이동평균(EMA), SW=스윙 고저")]
+    if notes:
+        parts.append(esc("\n".join(notes)))
+    parts.append(esc(final + "\n" + r["adx_sum"]))
+    return "\n".join(parts)
 
 
 # ───────── 모바일 화면 (docs/index.html) ─────────
@@ -295,9 +329,13 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 .tabs{display:flex;gap:8px;margin-bottom:10px}
 .tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
 .tabs button.on{background:#238636;color:#fff}
+.tb{width:100%;border-collapse:collapse;font-size:14px}.tb th{color:var(--mut);font-weight:400;font-size:12px;text-align:left;padding:4px 2px}
+.tb td{padding:8px 2px;border-top:1px solid #30363d}.tb small{color:var(--mut);margin-left:2px;font-size:11px}
 </style></head><body><div id="app">불러오는 중…</div>
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
+const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
+const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
 const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 let D=null,sel=0;
@@ -309,12 +347,10 @@ function render(){
     <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
     <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
     <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
-  ${a.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
-    <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
-    <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
-    <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
-    <div class="mut">${t.why}</div>
-    <div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
+  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>ADX</th><th>지지</th><th>저항</th></tr>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b></td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
+  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저</div></div>
+  ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
 }
 async function load(){
@@ -332,7 +368,7 @@ def send(msg):
     if TG_TOKEN and TG_CHAT:
         try:
             requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                          data={"chat_id": TG_CHAT, "text": msg}, timeout=10)
+                          data={"chat_id": TG_CHAT, "text": msg, "parse_mode": "HTML"}, timeout=10)
         except Exception as e:
             print("텔레그램 전송 오류:", e)
     return stamp
