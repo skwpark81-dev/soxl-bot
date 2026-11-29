@@ -16,9 +16,13 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 .tabs{display:flex;gap:8px;margin-bottom:10px}
 .tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
 .tabs button.on{background:#238636;color:#fff}
+.tb{width:100%;border-collapse:collapse;font-size:14px}.tb th{color:var(--mut);font-weight:400;font-size:12px;text-align:left;padding:4px 2px}
+.tb td{padding:8px 2px;border-top:1px solid #30363d}.tb small{color:var(--mut);margin-left:2px;font-size:11px}
 </style></head><body><div id="app">불러오는 중…</div>
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
+const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
+const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
 const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 let D=null,sel=0;
@@ -30,12 +34,10 @@ function render(){
     <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
     <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
     <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
-  ${a.tf.map(t=>{const v=V[t.verdict];return `<div class="card">
-    <div class="row"><b>${t.name}봉</b><span class="badge" style="background:${v[1]}">${v[0]}</span></div>
-    <div class="row"><span class="mut">RSI</span><b>${t.rsi??"-"}</b></div>${bar(t.rsi)}
-    <div class="row"><span class="mut">저항 / 지지</span><b>${t.res?"$"+t.res:"-"} / ${t.sup?"$"+t.sup:"-"}</b></div>
-    <div class="mut">${t.why}</div>
-    <div style="margin-top:6px;font-size:13px;color:${AC[t.adx_bias]}">${t.adx_txt}</div></div>`}).join("")}
+  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>ADX</th><th>지지</th><th>저항</th></tr>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b></td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
+  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저</div></div>
+  ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
 }
 async function load(){
