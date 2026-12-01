@@ -40,6 +40,7 @@ DOCS = os.getenv("DOCS_DIR", "docs")
 TFS = [("15분", "15m"), ("1시간", "1h"), ("4시간", "4h"), ("일봉", "1d"), ("주봉", "1w")]
 SEC = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
 AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+VOTE_TFS = ("15m", "1h", "4h")   # 종합 매수/매도 판단에 쓰는 시간대 (일봉·주봉은 표시만 하는 참고용)
 MIN_BARS = 40      # 이 개수보다 봉이 적은 시간대는 지표가 불안정해서 제외
 ICON = {"BUY": "🟢 매수", "SELL": "🔴 매도", "NEUTRAL": "⚪ 중립", "MIXED": "⚪ 혼조"}
 
@@ -262,24 +263,68 @@ def judge(df):
     }
 
 
+def today_stats(df15):
+    """오늘 오전 9시(KST)부터의 누적 시세. 매일 9시에 새로 시작(리셋)"""
+    n = dt.datetime.now(KST)
+    start = n.replace(hour=9, minute=0, second=0, microsecond=0)
+    if n < start:
+        start -= dt.timedelta(days=1)
+    d = df15[df15.index >= pd.Timestamp(start)]
+    if d.empty:
+        return None
+    o, c = float(d.Open.iloc[0]), float(d.Close.iloc[-1])
+    return {"since": start.strftime("%m-%d 09:00"), "open": num(o), "last": num(c),
+            "high": num(d.High.max()), "low": num(d.Low.min()), "chg": num((c / o - 1) * 100),
+            "vol": float(d.Volume.sum()), "series": [num(x) for x in d.Close.tolist()][-96:]}
+
+
+def log_hourly(a, h1, src):
+    """마감된 1시간봉을 CSV에 누적 기록. 빠진 시간은 다음 실행에서 자동으로 채움"""
+    path = os.path.join(DOCS, f"prices_{a['name']}.csv")
+    b = closed(h1, "1h").copy()
+    b.index = b.index.tz_convert(KST)
+    exists = os.path.exists(path)
+    old = pd.read_csv(path) if exists else pd.DataFrame()
+    if len(old):
+        b = b[b.index > pd.Timestamp(old["time"].iloc[-1], tz=KST)]
+    else:
+        b = b.tail(168)                       # 처음 만들 때는 최근 7일치부터
+    if b.empty:
+        return 0
+    out = pd.DataFrame({"time": b.index.strftime("%Y-%m-%d %H:%M"), "open": b.Open.round(4).values,
+                        "high": b.High.round(4).values, "low": b.Low.round(4).values,
+                        "close": b.Close.round(4).values, "volume": b.Volume.round(2).values,
+                        "src": "Binance" if src.startswith("Binance") else "Yahoo"})
+    os.makedirs(DOCS, exist_ok=True)
+    out.to_csv(path, mode="a", header=not exists or not len(old), index=False)
+    return len(out)
+
+
 def analyze(a, frames, source):
     tfs = []
     for n, k in TFS:
         df = frames.get(k)
         if df is None or len(df) < MIN_BARS:
             continue
-        tfs.append({"name": n, "key": k, **judge(closed(prep(df), k))})
-    votes = [t["verdict"] for t in tfs]
-    need = len(tfs) // 2 + 1                      # 과반이 같은 방향일 때만 종합 매수/매도
+        tfs.append({"name": n, "key": k, "ref": k not in VOTE_TFS, **judge(closed(prep(df), k))})
+    voters = [t for t in tfs if not t["ref"]]      # 일봉·주봉(참고용)은 종합 판단에서 제외
+    votes = [t["verdict"] for t in voters]
+    need = len(voters) // 2 + 1                    # 과반이 같은 방향일 때만 종합 매수/매도
     overall = "BUY" if votes.count("BUY") >= need else "SELL" if votes.count("SELL") >= need else "MIXED"
-    nb, ns, nr = (sum(t["adx_bias"] == k for t in tfs) for k in ("BUY", "SELL", "RANGE"))
-    return {"name": a["name"], "stock": a["stock"], "price": tfs[0]["price"], "source": source,
+    nb, ns, nr = (sum(t["adx_bias"] == k for t in voters) for k in ("BUY", "SELL", "RANGE"))
+    today = today_stats(frames["15m"])           # 진행 중인 봉까지 포함한 최신 가격
+    return {"name": a["name"], "stock": a["stock"], "price": today["last"] if today else tfs[0]["price"],
+            "today": today, "source": source,
             "overall": overall, "need": need, "tf": tfs,
             "adx_sum": f"ADX 우위: 매수 {nb} · 매도 {ns} · 횡보 {nr}"}
 
 
 def fp(p):
     return "-" if p is None else (f"{p:.0f}" if p >= 1000 else f"{p:.1f}" if p >= 100 else f"{p:.2f}")
+
+
+def fv(v):
+    return f"{v / 1e6:.2f}M" if v >= 1e6 else f"{v / 1e3:.1f}K" if v >= 1e3 else f"{v:.0f}"
 
 
 def table(r):
@@ -290,7 +335,7 @@ def table(r):
         rs = "-" if t["rsi"] is None else str(int(t["rsi"]))
         sup = fp(t["sup"]) + t["sup_tag"] if t["sup"] else "-"
         res = fp(t["res"]) + t["res_tag"] if t["res"] else "-"
-        rows.append(f"{t['key']:<3} {sig:<4} {rs:>3} {t['adx_cell']:<4} {sup:<9} {res:<9}".rstrip())
+        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {sig:<4} {rs:>3} {t['adx_cell']:<4} {sup:<9} {res:<9}".rstrip())
     return "\n".join(rows)
 
 
@@ -298,12 +343,16 @@ def report(r):
     head = [f"━━ {r['name']} ━━ ${fp(r['price'])}", f"출처: {r['source']}"]
     if r["stock"] and not us_open():
         head.append("🕒 미국장 마감 중 — 거래량 얇아 신뢰도 낮음")
-    notes = [f"{ICON[t['verdict']]} {t['name']}: {t['reason']}" for t in r["tf"]
+    t0 = r.get("today")
+    if t0:   # 오전 9시(KST)부터 누적, 매일 9시에 리셋
+        head.append(f"📅 오늘 09시~ 누적 {t0['chg']:+.2f}% (시 {fp(t0['open'])} → 현 {fp(t0['last'])})")
+        head.append(f"   고 {fp(t0['high'])} · 저 {fp(t0['low'])} · 거래량 {fv(t0['vol'])}")
+    notes = [f"{ICON[t['verdict']]} {t['name']}{'(참고)' if t['ref'] else ''}: {t['reason']}" for t in r["tf"]
              if t["verdict"] != "NEUTRAL" or "보류" in t["reason"]]
-    final = f"종합: {ICON[r['overall']]}" + (f" · 과반({r['need']}개↑) 일치 시 매수/매도" if r["overall"] == "MIXED" else "")
+    final = f"종합(15m·1h·4h): {ICON[r['overall']]}" + (f" · {r['need']}개 이상 일치 시 매수/매도" if r["overall"] == "MIXED" else "")
     parts = ["\n".join(esc(x) for x in head),
              "<pre>" + esc(table(r)) + "</pre>",
-             esc("ADX U상승·D하락·R횡보(+는 25↑ 강한추세) · SUP/RES의 E=이동평균(EMA), SW=스윙 고저")]
+             esc("ADX U상승·D하락·R횡보(+는 25↑ 강한추세) · SUP/RES의 E=이동평균(EMA), SW=스윙 고저\n* 일·주봉은 참고용 (종합 판단은 15m·1h·4h만 사용)")]
     if notes:
         parts.append(esc("\n".join(notes)))
     parts.append(esc(final + "\n" + r["adx_sum"]))
@@ -336,6 +385,10 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
 const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
 const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
+const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(1)+"K":String(Math.round(v));
+const spark=(s,up)=>{if(!s||s.length<2)return"";const lo=Math.min(...s),hi=Math.max(...s),W=300,H=60,r=(hi-lo)||1;
+  const pts=s.map((v,i)=>`${(i/(s.length-1)*W).toFixed(1)},${(H-(v-lo)/r*H).toFixed(1)}`).join(" ");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0"><polyline fill="none" stroke="${up?"#3fb950":"#f85149"}" stroke-width="2" points="${pts}"/></svg>`};
 const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 let D=null,sel=0;
@@ -344,17 +397,28 @@ function render(){
   app.innerHTML=`
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
   <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
-    <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span>
+    <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span><span class="mut" style="margin-left:6px">15분·1시간·4시간 기준</span>
     <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
     <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
+  ${a.today?`<div class="card"><div class="row"><b>오늘 누적 <span class="mut" style="font-weight:400">(${a.today.since} KST~, 매일 9시 리셋)</span></b><b style="color:${a.today.chg>=0?"var(--g)":"var(--r)"}">${a.today.chg>=0?"+":""}${a.today.chg}%</b></div>
+    ${spark(a.today.series,a.today.chg>=0)}
+    <div class="row"><span class="mut">시가 → 현재</span><b>${fp(a.today.open)} → ${fp(a.today.last)}</b></div>
+    <div class="row"><span class="mut">고가 / 저가</span><b>${fp(a.today.high)} / ${fp(a.today.low)}</b></div>
+    <div class="row"><span class="mut">누적 거래량</span><b>${fv(a.today.vol)}</b></div></div>`:""}
   <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>ADX</th><th>지지</th><th>저항</th></tr>
-  ${a.tf.map(t=>`<tr><td><b>${t.name}</b></td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
-  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저</div></div>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
+  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
+  <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
+  <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
+  ${(HR[a.name]||[]).slice(-24).reverse().map(r=>{const o=+r[1],c=+r[4],q=(c/o-1)*100;return `<tr><td>${r[0].slice(5)}</td><td>${fp(c)}</td><td style="color:${q>=0?"var(--g)":"var(--r)"}">${q>=0?"+":""}${q.toFixed(2)}%</td><td>${fv(+r[5])}</td></tr>`}).join("")||'<tr><td colspan="4" class="mut">기록 없음</td></tr>'}</table>
+  <div class="mut" style="margin-top:6px">시각은 1시간봉 시작 시각(KST), 종가는 그 시간 끝 가격 · 최근 24건 표시</div></div>
   <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
 }
+let HR={};
+const loadHr=async a=>{try{const rs=await fetch(`prices_${a.name}.csv?t=`+Date.now());if(!rs.ok)throw 0;HR[a.name]=(await rs.text()).trim().split("\n").slice(1).map(l=>l.split(","))}catch(e){HR[a.name]=[]}};
 async function load(){
-  try{D=await (await fetch("data.json?t="+Date.now())).json();render()}
+  try{D=await (await fetch("data.json?t="+Date.now())).json();await Promise.all(D.assets.map(loadHr));render()}
   catch(e){document.getElementById("app").textContent="데이터를 불러오지 못했어요. Actions를 한 번 실행했는지 확인하세요."}
 }
 load();setInterval(load,60000);
@@ -383,6 +447,12 @@ def main():
         raise SystemExit("모든 종목 데이터 수신 실패")
     n = dt.datetime.now(KST)
     now = n.strftime("%m-%d %H:%M KST")
+    for a in ASSETS:                           # 매시간 가격 기록 (1시간봉 시가·고가·저가·종가·거래량)
+        if a["name"] in data and "1h" in data[a["name"]][0]:
+            try:
+                log_hourly(a, data[a["name"]][0]["1h"], data[a["name"]][1])
+            except Exception as e:
+                print("가격 기록 실패:", e, flush=True)
     mark = n.replace(minute=SEND_MIN, second=0, microsecond=0)   # 가장 최근에 지나간 'SEND_MIN분' 기준 시각
     if n < mark:
         mark -= dt.timedelta(hours=1)
