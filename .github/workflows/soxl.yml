@@ -1,50 +1,53 @@
 name: soxl
 on:
   schedule:
-    - cron: "3,15,35 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       test:
-        description: "테스트 (시각·중복 무시하고 바로 전송)"
+        description: "테스트 (지금 바로 SOXL·BTC 리포트 1회 전송)"
         type: boolean
         default: false
 permissions:
   contents: write
-concurrency: alerts
+  actions: write
+concurrency:
+  group: ${{ github.event.inputs.test == 'true' && 'alerts-test' || 'alerts' }}
+  cancel-in-progress: false
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install yfinance pandas requests
-      - name: SOXL
-        continue-on-error: true
-        run: python soxl_check.py
-        env:
-          ASSET: SOXL
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
-          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
-          FORCE: ${{ github.event.inputs.test }}
-      - name: BTC
-        continue-on-error: true
-        run: python soxl_check.py
-        env:
-          ASSET: BTC
-          STATE_FILE: state_btc.json
-          DOCS_DIR: docs/btc
-          TG_TOKEN: ${{ secrets.BTC_TG_TOKEN || secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
-          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
-          FORCE: ${{ github.event.inputs.test }}
-      - name: 저장
-        run: |
+      - run: |
           git config user.name bot
           git config user.email bot@users.noreply.github.com
-          git add -A
-          git diff --cached --quiet && exit 0
-          git commit -m update
-          for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
+      - name: 테스트 (1회)
+        if: ${{ github.event.inputs.test == 'true' }}
+        run: python soxl_check.py
+        env:
+          RUN_ALL: "1"
+          FORCE: "true"
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          BTC_TG_TOKEN: ${{ secrets.BTC_TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
+      - name: 상시 실행
+        if: ${{ github.event.inputs.test != 'true' }}
+        run: python soxl_check.py
+        env:
+          LOOP_MIN: "330"
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          BTC_TG_TOKEN: ${{ secrets.BTC_TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          COINALYZE_KEY: ${{ secrets.COINALYZE_KEY }}
+      - name: 다음 실행 이어가기
+        if: ${{ always() && github.event.inputs.test != 'true' }}
+        run: gh workflow run soxl.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
