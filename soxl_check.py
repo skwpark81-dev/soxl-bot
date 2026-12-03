@@ -9,6 +9,7 @@
 import datetime as dt
 import json
 import os
+import subprocess
 import time
 from html import escape as esc
 from zoneinfo import ZoneInfo
@@ -22,7 +23,7 @@ ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대�
     {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False},
 ]
 ASSETS = [a for a in ALL_ASSETS if a["name"] in os.getenv("ASSET", "SOXL").split(",")]
-SEND_MIN = int(os.getenv("SEND_MIN", "25"))      # 매시 이 분(KST) 이후 첫 실행에서 리포트 전송
+SEND_MIN = int(os.getenv("SEND_MIN", "7"))        # 매시 이 분(KST)에 리포트 전송 (못 보냈으면 다음 확인 때 자동 재전송)
 RSI_N, ATR_N, VOL_N, ADX_N = 14, 14, 20, 14
 PIVOT_W = 5        # 스윙 고/저점 좌우 봉 수
 ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
@@ -427,24 +428,29 @@ load();setInterval(load,60000);
 
 # ───────── 실행 ─────────
 def send(msg):
+    """텔레그램 전송 → (시각, 성공여부). 토큰이 없으면 화면 출력만 하고 성공으로 처리"""
     stamp = dt.datetime.now(KST).strftime("%m-%d %H:%M")
     print(f"[{stamp} KST]\n{msg}\n", flush=True)
-    if TG_TOKEN and TG_CHAT:
-        try:
-            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                          data={"chat_id": TG_CHAT, "text": msg, "parse_mode": "HTML"}, timeout=10)
-        except Exception as e:
-            print("텔레그램 전송 오류:", e)
-    return stamp
+    if not (TG_TOKEN and TG_CHAT):
+        return stamp, True
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          data={"chat_id": TG_CHAT, "text": msg, "parse_mode": "HTML"}, timeout=15)
+        if r.status_code != 200:
+            print("텔레그램 응답 오류:", r.status_code, r.text[:200], flush=True)
+        return stamp, r.status_code == 200
+    except Exception as e:
+        print("텔레그램 전송 오류:", e, flush=True)
+        return stamp, False
 
 
-def main():
-    force = os.getenv("FORCE") == "true"   # 수동 실행에서 test 체크 → 시각·중복 무시하고 즉시 전송
+def run_once(force=False):
+    """한 번 확인: 데이터 갱신·가격 기록·화면 갱신, 보낼 때가 됐으면 전송. 전송 실패 시 False"""
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     data = load_all()
     results = [analyze(a, *data[a["name"]]) for a in ASSETS if a["name"] in data]
     if not results:
-        raise SystemExit("모든 종목 데이터 수신 실패")
+        raise RuntimeError("모든 종목 데이터 수신 실패")
     n = dt.datetime.now(KST)
     now = n.strftime("%m-%d %H:%M KST")
     for a in ASSETS:                           # 매시간 가격 기록 (1시간봉 시가·고가·저가·종가·거래량)
@@ -458,15 +464,15 @@ def main():
         mark -= dt.timedelta(hours=1)
     label = mark.strftime("%m-%d %H:%M")
 
-    history = state.get("history", [])
-    # 시간당 1회: 이번 기준시각(매시 SEND_MIN분)의 리포트를 아직 안 보냈으면 전송.
-    # GitHub 실행이 늦어도 '다음 실행'에서 바로 보내고, 같은 기준시각은 다시 보내지 않음
+    history, sent_ok = state.get("history", []), True
+    # 이번 기준시각(매시 SEND_MIN분)의 리포트를 아직 못 보냈으면 전송 (실패하면 기록하지 않아 다음에 재시도)
     if force or state.get("last_mark") != label:
         msg = f"⏰ {'·'.join(r['name'] for r in results)} 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
-        stamp = send(msg)
-        history.insert(0, {"t": stamp, "msg": msg})
-        if not force:
-            state["last_mark"] = label
+        stamp, sent_ok = send(msg)
+        if sent_ok:
+            history.insert(0, {"t": stamp, "msg": msg})
+            if not force:
+                state["last_mark"] = label
     state["history"] = history[:8]
 
     os.makedirs(DOCS, exist_ok=True)
@@ -476,6 +482,85 @@ def main():
         f.write(PAGE)
     with open(STATE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
+    return sent_ok
+
+
+# ───────── 상시 실행(루프) 모드: GitHub Actions 한 번 실행이 약 5시간 30분 동안 계속 확인 ─────────
+JOBS = [
+    {"asset": "SOXL", "state": "state.json", "docs": "docs", "token": os.getenv("TG_TOKEN")},
+    {"asset": "BTC", "state": "state_btc.json", "docs": "docs/btc",
+     "token": os.getenv("BTC_TG_TOKEN") or os.getenv("TG_TOKEN")},
+]
+WAKE_MINUTES = (SEND_MIN, (SEND_MIN + 30) % 60)   # 매시 7분(발송) + 37분(화면 갱신·미발송 백업)
+
+
+def configure(job):
+    global ASSETS, STATE, DOCS, TG_TOKEN
+    ASSETS = [a for a in ALL_ASSETS if a["name"] == job["asset"]]
+    STATE, DOCS, TG_TOKEN = job["state"], job["docs"], job["token"]
+
+
+def git_save():
+    """변경분을 저장소에 커밋·푸시 (충돌 시 재시도)"""
+    def sh(*cmd):
+        return subprocess.run(cmd, capture_output=True, text=True)
+    sh("git", "add", "-A")
+    if sh("git", "diff", "--cached", "--quiet").returncode == 0:
+        return
+    sh("git", "commit", "-m", "update")
+    for _ in range(3):
+        if sh("git", "pull", "--rebase", "-q").returncode == 0 and sh("git", "push", "-q").returncode == 0:
+            return
+        time.sleep(5)
+    print("git push 실패 (다음 저장 때 재시도)", flush=True)
+
+
+def sleep_until_next_wake(end):
+    n = dt.datetime.now(KST)
+    nxt = min(t for k in (0, 1) for m in WAKE_MINUTES
+              for t in [n.replace(minute=m, second=5, microsecond=0) + dt.timedelta(hours=k)] if t > n)
+    while True:
+        left = min((nxt - dt.datetime.now(KST)).total_seconds(), end - time.time())
+        if left <= 0:
+            return
+        time.sleep(min(left, 30))
+
+
+def loop(minutes):
+    end = time.time() + minutes * 60
+    while True:
+        for job in JOBS:
+            configure(job)
+            for attempt in range(3):          # 데이터·전송 실패 시 1분 간격으로 재시도
+                try:
+                    if run_once():
+                        break
+                except Exception as e:
+                    print(f"[{job['asset']}] 오류:", e, flush=True)
+                if attempt < 2:
+                    time.sleep(60)
+        git_save()
+        if time.time() >= end:
+            return
+        sleep_until_next_wake(end)
+        if time.time() >= end:
+            return
+
+
+def main():
+    force = os.getenv("FORCE") == "true"   # 테스트: 시각·중복 무시하고 즉시 전송
+    loop_min = float(os.getenv("LOOP_MIN") or 0)
+    if loop_min > 0:
+        loop(loop_min)
+    elif os.getenv("RUN_ALL") == "1":      # SOXL·BTC 한 번씩
+        for job in JOBS:
+            configure(job)
+            try:
+                run_once(force)
+            except Exception as e:
+                print(f"[{job['asset']}] 오류:", e, flush=True)
+    else:                                  # 환경변수(ASSET 등)로 지정한 종목만 한 번
+        run_once(force)
 
 
 if __name__ == "__main__":
