@@ -242,7 +242,7 @@ def judge(df):
         why.append("밴드 수축")
     vw = num(c.vwma)
     return {
-        "pb": num(pb, 0), "bw": num(c.bb_w * 100, 1), "bb_state": bb_state, "sqz": sqz,
+        "bb_up": num(c.bb_up), "bb_lo": num(c.bb_lo), "pb": num(pb, 0), "bw": num(c.bb_w * 100, 1), "bb_state": bb_state, "sqz": sqz,
         "vwma": vw, "vw_pos": None if vw is None else ("+" if price >= vw else "-"),
         "reason": " · ".join(why[1:]),
         "sup_tag": s_tag if s else "", "res_tag": r_tag if r else "",
@@ -333,11 +333,14 @@ def table(r):
 
 
 def bb_table(r):
-    rows = [f"{'TF':<3} {'%B':>4} {'BW%':>5} STATE"]
+    rows = [f"{'TF':<3} {'%B':>3} {'BW%':>4} {'UPPER':<7} {'LOWER':<7} STATE"]
     for t in r["tf"]:
         pb = "-" if t["pb"] is None else str(int(t["pb"]))
         bw = "-" if t["bw"] is None else f"{t['bw']:.1f}"
-        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {pb:>4} {bw:>5} {t['bb_state']}{'+SQZ' if t['sqz'] else ''}")
+        up = fp(t["bb_up"]) if t["bb_up"] else "-"
+        lo = fp(t["bb_lo"]) if t["bb_lo"] else "-"
+        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {pb:>3} {bw:>4} {up:<7} {lo:<7} "
+                    f"{t['bb_state']}{'+SQZ' if t['sqz'] else ''}".rstrip())
     return "\n".join(rows)
 
 
@@ -357,7 +360,7 @@ def report(r):
     parts = ["\n".join(esc(x) for x in head),
              "<pre>" + esc(table(r)) + "</pre>",
              esc("VWMA 뒤 +는 현재가가 VWMA 위, -는 아래 · SUP/RES 표기: E=EMA, VW=VWMA, SW=스윙 고저\n* 일·주봉은 참고용 (종합 판단은 15m·1h·4h만 사용)"),
-             esc("볼린저밴드(20, 2σ): %B 0=하단·100=상단, BW=밴드폭(%), SQZ=수축"),
+             esc("볼린저밴드(20, 2σ): UPPER/LOWER=상단·하단 가격, %B 0=하단·100=상단, BW=밴드폭(%), SQZ=수축"),
              "<pre>" + esc(bb_table(r)) + "</pre>"]
     if notes:
         parts.append(esc("\n".join(notes)))
@@ -414,9 +417,9 @@ function render(){
   ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
   <div class="mut" style="margin-top:8px">VWMA ▲=현재가가 위 ▼=아래 · 지지/저항 E=EMA VW=VWMA SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
   <div class="card"><b>볼린저밴드 <span class="mut" style="font-weight:400">(20, 2σ)</span></b>
-  <table class="tb"><tr><th>봉</th><th>%B</th><th>밴드폭</th><th>상태</th></tr>
-  ${a.tf.map(t=>{const S={ABOVE:"상단 이탈",UPPER:"상단 근접",MID:"중간",LOWER:"하단 근접",BELOW:"하단 이탈"};const c=t.pb==null?"":(t.pb>=80?"var(--r)":t.pb<=20?"var(--g)":"");return `<tr><td><b>${t.name}</b></td><td style="color:${c}">${t.pb??"-"}</td><td>${t.bw??"-"}%</td><td>${S[t.bb_state]||"-"}${t.sqz?' <small style="color:#d29922">수축</small>':""}</td></tr>`}).join("")}</table>
-  <div class="mut" style="margin-top:8px">%B: 0=하단 밴드, 100=상단 밴드 · 상단 근접은 과열, 하단 근접은 과매도 참고 · 수축=밴드폭이 최근 120봉 중 하위 20%</div></div>
+  <table class="tb"><tr><th>봉</th><th>상단</th><th>하단</th><th>%B</th><th>폭</th><th>상태</th></tr>
+  ${a.tf.map(t=>{const S={ABOVE:"상단 이탈",UPPER:"상단 근접",MID:"중간",LOWER:"하단 근접",BELOW:"하단 이탈"};const c=t.pb==null?"":(t.pb>=80?"var(--r)":t.pb<=20?"var(--g)":"");return `<tr><td><b>${t.name}</b></td><td>${fp(t.bb_up)}</td><td>${fp(t.bb_lo)}</td><td style="color:${c}">${t.pb??"-"}</td><td>${t.bw??"-"}%</td><td>${S[t.bb_state]||"-"}${t.sqz?' <small style="color:#d29922">수축</small>':""}</td></tr>`}).join("")}</table>
+  <div class="mut" style="margin-top:8px">상단·하단=밴드 가격 · %B: 0=하단 밴드, 100=상단 밴드 · 상단 근접은 과열, 하단 근접은 과매도 참고 · 수축=밴드폭이 최근 120봉 중 하위 20%</div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
