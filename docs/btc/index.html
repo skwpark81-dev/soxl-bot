@@ -24,10 +24,9 @@ const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:
 const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
 const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
 const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(1)+"K":String(Math.round(v));
-const spark=(s,up)=>{if(!s||s.length<2)return"";const lo=Math.min(...s),hi=Math.max(...s),W=300,H=60,r=(hi-lo)||1;
-  const pts=s.map((v,i)=>`${(i/(s.length-1)*W).toFixed(1)},${(H-(v-lo)/r*H).toFixed(1)}`).join(" ");
-  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0"><polyline fill="none" stroke="${up?"#3fb950":"#f85149"}" stroke-width="2" points="${pts}"/></svg>`};
-const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
+const spark=(s,up,v)=>{if(!s||s.length<2)return"";const all=v?s.concat(v):s,lo=Math.min(...all),hi=Math.max(...all),W=300,H=60,r=(hi-lo)||1;
+  const pl=(arr,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}"${dash?' stroke-dasharray="4 3"':''} points="${arr.map((y,i)=>`${(i/(arr.length-1)*W).toFixed(1)},${(H-(y-lo)/r*H).toFixed(1)}`).join(" ")}"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0">${v?pl(v,"#d29922",1.5,true):""}${pl(s,up?"#3fb950":"#f85149",2,false)}</svg>`};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 let D=null,sel=0;
 function render(){
@@ -36,16 +35,20 @@ function render(){
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
   <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
     <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span><span class="mut" style="margin-left:6px">15분·1시간·4시간 기준</span>
-    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
-    <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
+    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div></div>
   ${a.today?`<div class="card"><div class="row"><b>오늘 누적 <span class="mut" style="font-weight:400">(${a.today.since} KST~, 매일 9시 리셋)</span></b><b style="color:${a.today.chg>=0?"var(--g)":"var(--r)"}">${a.today.chg>=0?"+":""}${a.today.chg}%</b></div>
-    ${spark(a.today.series,a.today.chg>=0)}
+    ${spark(a.today.series,a.today.chg>=0,a.today.vseries)}
     <div class="row"><span class="mut">시가 → 현재</span><b>${fp(a.today.open)} → ${fp(a.today.last)}</b></div>
     <div class="row"><span class="mut">고가 / 저가</span><b>${fp(a.today.high)} / ${fp(a.today.low)}</b></div>
+    ${a.today.vwap!=null?`<div class="row"><span class="mut">VWAP (9시~, 점선)</span><b>${fp(a.today.vwap)} <small style="color:${a.today.vwap_dev>=0?"var(--g)":"var(--r)"}">현재가 ${a.today.vwap_dev>=0?"+":""}${a.today.vwap_dev}%</small></b></div>`:""}
     <div class="row"><span class="mut">누적 거래량</span><b>${fv(a.today.vol)}</b></div></div>`:""}
-  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>ADX</th><th>지지</th><th>저항</th></tr>
-  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
-  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
+  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>VWMA</th><th>지지</th><th>저항</th></tr>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
+  <div class="mut" style="margin-top:8px">VWMA ▲=현재가가 위 ▼=아래 · 지지/저항 E=EMA VW=VWMA SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
+  <div class="card"><b>볼린저밴드 <span class="mut" style="font-weight:400">(20, 2σ)</span></b>
+  <table class="tb"><tr><th>봉</th><th>%B</th><th>밴드폭</th><th>상태</th></tr>
+  ${a.tf.map(t=>{const S={ABOVE:"상단 이탈",UPPER:"상단 근접",MID:"중간",LOWER:"하단 근접",BELOW:"하단 이탈"};const c=t.pb==null?"":(t.pb>=80?"var(--r)":t.pb<=20?"var(--g)":"");return `<tr><td><b>${t.name}</b></td><td style="color:${c}">${t.pb??"-"}</td><td>${t.bw??"-"}%</td><td>${S[t.bb_state]||"-"}${t.sqz?' <small style="color:#d29922">수축</small>':""}</td></tr>`}).join("")}</table>
+  <div class="mut" style="margin-top:8px">%B: 0=하단 밴드, 100=상단 밴드 · 상단 근접은 과열, 하단 근접은 과매도 참고 · 수축=밴드폭이 최근 120봉 중 하위 20%</div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
