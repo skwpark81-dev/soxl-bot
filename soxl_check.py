@@ -2,7 +2,7 @@
 """
 1시간 리포트 봇 (GitHub Actions 1회 실행형) — 환경변수 ASSET=SOXL 또는 ASSET=BTC 로 종목 선택
 - 데이터: Binance 선물(SOXLUSDT/BTCUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
-- 15분/1시간/4시간/일봉/주봉 각각 [매수 / 매도 / 중립] 판정 + ADX 기준 추세 해석 (확정봉 기준)
+- 15분/1시간/4시간/일봉/주봉 각각 [매수 / 매도 / 중립] 판정 + VWMA·볼린저밴드·당일 VWAP(오전 9시~) 표시 (확정봉 기준)
 - 매시 SEND_MIN분(기본 25분) 이후 첫 실행에서 시간당 1회만 텔레그램 전송 + 실행마다 docs/ 화면 갱신
 종목 추가: 아래 ASSETS에 한 줄 추가
 """
@@ -24,14 +24,14 @@ ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대�
 ]
 ASSETS = [a for a in ALL_ASSETS if a["name"] in os.getenv("ASSET", "SOXL").split(",")]
 SEND_MIN = int(os.getenv("SEND_MIN", "7"))        # 매시 이 분(KST)에 리포트 전송 (못 보냈으면 다음 확인 때 자동 재전송)
-RSI_N, ATR_N, VOL_N, ADX_N = 14, 14, 20, 14
+RSI_N, ATR_N, VOL_N, VWMA_N = 14, 14, 20, 20   # VWMA_N: 거래량가중이동평균 기간
 PIVOT_W = 5        # 스윙 고/저점 좌우 봉 수
 ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
 RVOL_MIN = 1.2     # 거래량 배수 기준
 BUY_RSI = 40       # 최근 6봉 RSI가 이 값 이하로 눌린 뒤 반등하면 매수 후보
 SELL_RSI = 65      # 최근 6봉 RSI가 이 값 이상으로 과열된 뒤 꺾이면 매도 후보
+BB_N, BB_K = 20, 2     # 볼린저밴드: 20봉, 표준편차 2배
 MA_LENS = (20, 50, 200)   # 이동평균(EMA) 지지/저항에 쓸 기간
-ADX_STRONG = 25    # ADX가 이 값 이상이면 '강한 추세' → 역추세 신호 보류
 
 TG_TOKEN, TG_CHAT = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT")
 CZ_KEY = os.getenv("COINALYZE_KEY")
@@ -60,23 +60,15 @@ def atr(df, n=ATR_N):
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
 
-def adx(df, n=ADX_N):
-    up, dn = df.High.diff(), -df.Low.diff()
-    pdm = ((up > dn) & (up > 0)) * up
-    mdm = ((dn > up) & (dn > 0)) * dn
-    a = atr(df, n)
-    pdi = 100 * pdm.ewm(alpha=1 / n, adjust=False).mean() / a
-    mdi = 100 * mdm.ewm(alpha=1 / n, adjust=False).mean() / a
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi)
-    return dx.ewm(alpha=1 / n, adjust=False).mean(), pdi, mdi
-
-
 def prep(df):
     df = df.copy()
     df["rsi"] = rsi(df.Close)
     df["atr"] = atr(df)
     df["rvol"] = df.Volume / df.Volume.rolling(VOL_N).mean()
-    df["adx"], df["pdi"], df["mdi"] = adx(df)
+    df["vwma"] = (df.Close * df.Volume).rolling(VWMA_N).sum() / df.Volume.rolling(VWMA_N).sum()   # 거래량가중이동평균
+    mid, sd = df.Close.rolling(BB_N).mean(), df.Close.rolling(BB_N).std(ddof=0)
+    df["bb_up"], df["bb_lo"] = mid + BB_K * sd, mid - BB_K * sd
+    df["bb_w"] = (df.bb_up - df.bb_lo) / mid                  # 밴드폭 (수축·확대)
     for n in MA_LENS:
         df[f"ema{n}"] = df.Close.ewm(span=n, adjust=False).mean()
     return df
@@ -196,19 +188,6 @@ def us_open():
 
 
 # ───────── 판정 ─────────
-def adx_view(c, p):
-    """ADX/DI 기준 추세 해석: (BUY|SELL|RANGE, 설명)"""
-    a, up = float(c.adx), float(c.pdi) > float(c.mdi)
-    head = f"ADX {a:.0f}{'↑' if c.adx > p.adx else '↓'} (+DI {c.pdi:.0f}/-DI {c.mdi:.0f})"
-    if a >= ADX_STRONG:
-        return ("BUY", f"{head} 강한 상승추세 → 매수 우위 (눌림목 매수)") if up else \
-               ("SELL", f"{head} 강한 하락추세 → 매도 우위 (반등 시 매도, 매수 보류)")
-    if a >= 20:
-        return ("BUY", f"{head} 상승추세 형성 중 → 매수 약한 우위") if up else \
-               ("SELL", f"{head} 하락추세 형성 중 → 매도 약한 우위")
-    return ("RANGE", f"{head} 횡보 → 지지선 매수 / 저항선 매도")
-
-
 def judge(df):
     """확정봉 df 기준으로 매수/매도/중립 판정"""
     c, p = df.iloc[-1], df.iloc[-2]
@@ -217,8 +196,9 @@ def judge(df):
     s = max([x for x in sup if x < price], default=None)
     r = min([x for x in res if x > price], default=None)
     s_tag = r_tag = "SW"                                   # SW=스윙 고저, E20/E50/E200=이동평균
-    ma_s = max(((float(c[f"ema{n}"]), f"E{n}") for n in MA_LENS if c[f"ema{n}"] < price), default=None)
-    ma_r = min(((float(c[f"ema{n}"]), f"E{n}") for n in MA_LENS if c[f"ema{n}"] > price), default=None)
+    mas = [(float(c[f"ema{n}"]), f"E{n}") for n in MA_LENS] + [(float(c.vwma), "VW")]   # E=EMA, VW=VWMA
+    ma_s = max((m for m in mas if m[0] < price), default=None)
+    ma_r = min((m for m in mas if m[0] > price), default=None)
     if ma_s and (s is None or ma_s[0] > s):
         s, s_tag = ma_s
     if ma_r and (r is None or ma_r[0] < r):
@@ -231,17 +211,15 @@ def judge(df):
 
     raw_buy = rmin <= BUY_RSI and c.rsi > p.rsi and c.rsi < 55 and (near_sup or vol_ok)
     raw_sell = rmax >= SELL_RSI and c.rsi < p.rsi and c.rsi > 45 and (near_res or vol_ok)
-    strong_dn = c.adx >= ADX_STRONG and c.mdi > c.pdi
-    strong_up = c.adx >= ADX_STRONG and c.pdi > c.mdi
-    buy = raw_buy and c.Close > c.Open and not strong_dn     # 양봉 확인 + 강한 하락추세 아님
-    sell = raw_sell and c.Close < c.Open and not strong_up   # 음봉 확인 + 강한 상승추세 아님
+    buy = raw_buy and c.Close > c.Open      # 양봉(확인봉)일 때만 매수
+    sell = raw_sell and c.Close < c.Open    # 음봉(확인봉)일 때만 매도
     verdict = "BUY" if buy else "SELL" if sell else "NEUTRAL"
 
     why = [f"RSI {c.rsi:.0f}"]
     if raw_buy and not buy:
-        why.append("매수 후보지만 보류(역추세/확인봉 부족)")
+        why.append("매수 후보지만 보류(확인봉 부족)")
     if raw_sell and not sell:
-        why.append("매도 후보지만 보류(역추세/확인봉 부족)")
+        why.append("매도 후보지만 보류(확인봉 부족)")
     if verdict == "BUY":
         why.append("저점 후 반등")
     if verdict == "SELL":
@@ -252,11 +230,21 @@ def judge(df):
         why.append("저항 근접")
     if vol_ok:
         why.append(f"거래량 {c.rvol:.1f}x")
-    bias, atxt = adx_view(c, p)
-    a_ = float(c.adx)
-    adx_cell = f"{a_:.0f}{'R' if a_ < 20 else 'U' if c.pdi > c.mdi else 'D'}{'+' if a_ >= ADX_STRONG else ''}"
+    den = float(c.bb_up - c.bb_lo)
+    pb = (price - float(c.bb_lo)) / den * 100 if den > 0 else None       # %B: 0=하단, 100=상단
+    sqz = bool(pd.notna(c.bb_w) and c.bb_w <= df.bb_w.iloc[-120:].quantile(0.2))   # 최근 120봉 중 밴드폭 하위 20% = 수축
+    bb_state = "--" if pb is None else "ABOVE" if pb > 100 else "BELOW" if pb < 0 else "UPPER" if pb >= 80 else "LOWER" if pb <= 20 else "MID"
+    if bb_state in ("ABOVE", "UPPER"):
+        why.append("볼린저 상단 " + ("이탈" if bb_state == "ABOVE" else "근접"))
+    if bb_state in ("BELOW", "LOWER"):
+        why.append("볼린저 하단 " + ("이탈" if bb_state == "BELOW" else "근접"))
+    if sqz:
+        why.append("밴드 수축")
+    vw = num(c.vwma)
     return {
-        "adx_bias": bias, "adx_txt": atxt, "adx_cell": adx_cell, "reason": " · ".join(why[1:]),
+        "pb": num(pb, 0), "bw": num(c.bb_w * 100, 1), "bb_state": bb_state, "sqz": sqz,
+        "vwma": vw, "vw_pos": None if vw is None else ("+" if price >= vw else "-"),
+        "reason": " · ".join(why[1:]),
         "sup_tag": s_tag if s else "", "res_tag": r_tag if r else "",
         "verdict": verdict, "price": num(price), "rsi": num(c.rsi, 0), "rvol": num(c.rvol, 1),
         "sup": num(s), "res": num(r), "why": " · ".join(why),
@@ -274,9 +262,14 @@ def today_stats(df15):
     if d.empty:
         return None
     o, c = float(d.Open.iloc[0]), float(d.Close.iloc[-1])
+    tp = (d.High + d.Low + d.Close) / 3                       # 대표가격
+    cv, cpv = d.Volume.cumsum(), (tp * d.Volume).cumsum()
+    vser = (cpv / cv.where(cv > 0)).fillna(tp)                # 오전 9시부터 누적 VWAP (거래량 0이면 대표가격)
+    vwap = float(vser.iloc[-1])
     return {"since": start.strftime("%m-%d 09:00"), "open": num(o), "last": num(c),
             "high": num(d.High.max()), "low": num(d.Low.min()), "chg": num((c / o - 1) * 100),
-            "vol": float(d.Volume.sum()), "series": [num(x) for x in d.Close.tolist()][-96:]}
+            "vol": float(d.Volume.sum()), "series": [num(x) for x in d.Close.tolist()][-96:],
+            "vwap": num(vwap), "vwap_dev": num((c / vwap - 1) * 100), "vseries": [num(x) for x in vser.tolist()][-96:]}
 
 
 def log_hourly(a, h1, src):
@@ -312,12 +305,10 @@ def analyze(a, frames, source):
     votes = [t["verdict"] for t in voters]
     need = len(voters) // 2 + 1                    # 과반이 같은 방향일 때만 종합 매수/매도
     overall = "BUY" if votes.count("BUY") >= need else "SELL" if votes.count("SELL") >= need else "MIXED"
-    nb, ns, nr = (sum(t["adx_bias"] == k for t in voters) for k in ("BUY", "SELL", "RANGE"))
     today = today_stats(frames["15m"])           # 진행 중인 봉까지 포함한 최신 가격
     return {"name": a["name"], "stock": a["stock"], "price": today["last"] if today else tfs[0]["price"],
             "today": today, "source": source,
-            "overall": overall, "need": need, "tf": tfs,
-            "adx_sum": f"ADX 우위: 매수 {nb} · 매도 {ns} · 횡보 {nr}"}
+            "overall": overall, "need": need, "tf": tfs}
 
 
 def fp(p):
@@ -330,13 +321,23 @@ def fv(v):
 
 def table(r):
     """고정폭(영문/숫자만) 표 — 텔레그램 <pre>에서 줄이 맞도록"""
-    rows = [f"{'TF':<3} {'SIG':<4} {'RSI':>3} {'ADX':<4} {'SUP':<9} {'RES':<9}"]
+    rows = [f"{'TF':<3} {'SIG':<4} {'RSI':>3} {'VWMA':<6} {'SUP':<9} {'RES':<9}"]
     for t in r["tf"]:
         sig = {"BUY": "BUY", "SELL": "SELL"}.get(t["verdict"], "--")
         rs = "-" if t["rsi"] is None else str(int(t["rsi"]))
         sup = fp(t["sup"]) + t["sup_tag"] if t["sup"] else "-"
         res = fp(t["res"]) + t["res_tag"] if t["res"] else "-"
-        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {sig:<4} {rs:>3} {t['adx_cell']:<4} {sup:<9} {res:<9}".rstrip())
+        vw = fp(t["vwma"]) + t["vw_pos"] if t["vwma"] else "-"
+        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {sig:<4} {rs:>3} {vw:<6} {sup:<9} {res:<9}".rstrip())
+    return "\n".join(rows)
+
+
+def bb_table(r):
+    rows = [f"{'TF':<3} {'%B':>4} {'BW%':>5} STATE"]
+    for t in r["tf"]:
+        pb = "-" if t["pb"] is None else str(int(t["pb"]))
+        bw = "-" if t["bw"] is None else f"{t['bw']:.1f}"
+        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {pb:>4} {bw:>5} {t['bb_state']}{'+SQZ' if t['sqz'] else ''}")
     return "\n".join(rows)
 
 
@@ -348,15 +349,19 @@ def report(r):
     if t0:   # 오전 9시(KST)부터 누적, 매일 9시에 리셋
         head.append(f"📅 오늘 09시~ 누적 {t0['chg']:+.2f}% (시 {fp(t0['open'])} → 현 {fp(t0['last'])})")
         head.append(f"   고 {fp(t0['high'])} · 저 {fp(t0['low'])} · 거래량 {fv(t0['vol'])}")
+        if t0.get("vwap") is not None:
+            head.append(f"   VWAP {fp(t0['vwap'])} · 현재가 {abs(t0['vwap_dev']):.2f}% {'위' if t0['vwap_dev'] >= 0 else '아래'}")
     notes = [f"{ICON[t['verdict']]} {t['name']}{'(참고)' if t['ref'] else ''}: {t['reason']}" for t in r["tf"]
              if t["verdict"] != "NEUTRAL" or "보류" in t["reason"]]
     final = f"종합(15m·1h·4h): {ICON[r['overall']]}" + (f" · {r['need']}개 이상 일치 시 매수/매도" if r["overall"] == "MIXED" else "")
     parts = ["\n".join(esc(x) for x in head),
              "<pre>" + esc(table(r)) + "</pre>",
-             esc("ADX U상승·D하락·R횡보(+는 25↑ 강한추세) · SUP/RES의 E=이동평균(EMA), SW=스윙 고저\n* 일·주봉은 참고용 (종합 판단은 15m·1h·4h만 사용)")]
+             esc("VWMA 뒤 +는 현재가가 VWMA 위, -는 아래 · SUP/RES 표기: E=EMA, VW=VWMA, SW=스윙 고저\n* 일·주봉은 참고용 (종합 판단은 15m·1h·4h만 사용)"),
+             esc("볼린저밴드(20, 2σ): %B 0=하단·100=상단, BW=밴드폭(%), SQZ=수축"),
+             "<pre>" + esc(bb_table(r)) + "</pre>"]
     if notes:
         parts.append(esc("\n".join(notes)))
-    parts.append(esc(final + "\n" + r["adx_sum"]))
+    parts.append(esc(final))
     return "\n".join(parts)
 
 
@@ -387,10 +392,9 @@ const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:
 const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
 const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
 const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(1)+"K":String(Math.round(v));
-const spark=(s,up)=>{if(!s||s.length<2)return"";const lo=Math.min(...s),hi=Math.max(...s),W=300,H=60,r=(hi-lo)||1;
-  const pts=s.map((v,i)=>`${(i/(s.length-1)*W).toFixed(1)},${(H-(v-lo)/r*H).toFixed(1)}`).join(" ");
-  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0"><polyline fill="none" stroke="${up?"#3fb950":"#f85149"}" stroke-width="2" points="${pts}"/></svg>`};
-const AC={BUY:"var(--g)",SELL:"var(--r)",RANGE:"#d29922"};
+const spark=(s,up,v)=>{if(!s||s.length<2)return"";const all=v?s.concat(v):s,lo=Math.min(...all),hi=Math.max(...all),W=300,H=60,r=(hi-lo)||1;
+  const pl=(arr,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}"${dash?' stroke-dasharray="4 3"':''} points="${arr.map((y,i)=>`${(i/(arr.length-1)*W).toFixed(1)},${(H-(y-lo)/r*H).toFixed(1)}`).join(" ")}"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0">${v?pl(v,"#d29922",1.5,true):""}${pl(s,up?"#3fb950":"#f85149",2,false)}</svg>`};
 const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><i style="left:calc(${v||0}% - 2px)"></i></div>`;
 let D=null,sel=0;
 function render(){
@@ -399,16 +403,20 @@ function render(){
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
   <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
     <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span><span class="mut" style="margin-left:6px">15분·1시간·4시간 기준</span>
-    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div>
-    <div class="mut" style="margin-top:4px">${a.adx_sum}</div></div>
+    <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div></div>
   ${a.today?`<div class="card"><div class="row"><b>오늘 누적 <span class="mut" style="font-weight:400">(${a.today.since} KST~, 매일 9시 리셋)</span></b><b style="color:${a.today.chg>=0?"var(--g)":"var(--r)"}">${a.today.chg>=0?"+":""}${a.today.chg}%</b></div>
-    ${spark(a.today.series,a.today.chg>=0)}
+    ${spark(a.today.series,a.today.chg>=0,a.today.vseries)}
     <div class="row"><span class="mut">시가 → 현재</span><b>${fp(a.today.open)} → ${fp(a.today.last)}</b></div>
     <div class="row"><span class="mut">고가 / 저가</span><b>${fp(a.today.high)} / ${fp(a.today.low)}</b></div>
+    ${a.today.vwap!=null?`<div class="row"><span class="mut">VWAP (9시~, 점선)</span><b>${fp(a.today.vwap)} <small style="color:${a.today.vwap_dev>=0?"var(--g)":"var(--r)"}">현재가 ${a.today.vwap_dev>=0?"+":""}${a.today.vwap_dev}%</small></b></div>`:""}
     <div class="row"><span class="mut">누적 거래량</span><b>${fv(a.today.vol)}</b></div></div>`:""}
-  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>ADX</th><th>지지</th><th>저항</th></tr>
-  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td style="color:${AC[t.adx_bias]}">${t.adx_cell}</td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
-  <div class="mut" style="margin-top:8px">ADX U상승·D하락·R횡보(+는 강한추세) · 지지/저항 E=이동평균(EMA) SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
+  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>VWMA</th><th>지지</th><th>저항</th></tr>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
+  <div class="mut" style="margin-top:8px">VWMA ▲=현재가가 위 ▼=아래 · 지지/저항 E=EMA VW=VWMA SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
+  <div class="card"><b>볼린저밴드 <span class="mut" style="font-weight:400">(20, 2σ)</span></b>
+  <table class="tb"><tr><th>봉</th><th>%B</th><th>밴드폭</th><th>상태</th></tr>
+  ${a.tf.map(t=>{const S={ABOVE:"상단 이탈",UPPER:"상단 근접",MID:"중간",LOWER:"하단 근접",BELOW:"하단 이탈"};const c=t.pb==null?"":(t.pb>=80?"var(--r)":t.pb<=20?"var(--g)":"");return `<tr><td><b>${t.name}</b></td><td style="color:${c}">${t.pb??"-"}</td><td>${t.bw??"-"}%</td><td>${S[t.bb_state]||"-"}${t.sqz?' <small style="color:#d29922">수축</small>':""}</td></tr>`}).join("")}</table>
+  <div class="mut" style="margin-top:8px">%B: 0=하단 밴드, 100=상단 밴드 · 상단 근접은 과열, 하단 근접은 과매도 참고 · 수축=밴드폭이 최근 120봉 중 하위 20%</div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
