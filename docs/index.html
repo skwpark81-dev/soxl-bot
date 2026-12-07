@@ -13,8 +13,8 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 .bar b{position:absolute;top:0;width:1px;height:8px;background:#8b949e}
 .bar i{position:absolute;top:-3px;width:5px;height:14px;background:#fff;border-radius:3px}
 .msg{white-space:pre-wrap;font-size:13px;border-top:1px solid #30363d;padding:8px 0}
-.tabs{display:flex;gap:8px;margin-bottom:10px}
-.tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.tabs button{flex:1 0 22%;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
 .tabs button.on{background:#238636;color:#fff}
 .tb{width:100%;border-collapse:collapse;font-size:14px}.tb th{color:var(--mut);font-weight:400;font-size:12px;text-align:left;padding:4px 2px}
 .tb td{padding:8px 2px;border-top:1px solid #30363d}.tb small{color:var(--mut);margin-left:2px;font-size:11px}
@@ -31,6 +31,7 @@ const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><
 let D=null,sel=0;
 function render(){
   const app=document.getElementById("app"),a=D.assets[sel],o=V[a.overall];
+  const hs=D.history.filter(h=>!h.name||h.name===a.name);
   app.innerHTML=`
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
   <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
@@ -54,7 +55,7 @@ function render(){
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
   ${(HR[a.name]||[]).slice(-24).reverse().map(r=>{const o=+r[1],c=+r[4],q=(c/o-1)*100;return `<tr><td>${r[0].slice(5)}</td><td>${fp(c)}</td><td style="color:${q>=0?"var(--g)":"var(--r)"}">${q>=0?"+":""}${q.toFixed(2)}%</td><td>${fv(+r[5])}</td></tr>`}).join("")||'<tr><td colspan="4" class="mut">기록 없음</td></tr>'}</table>
   <div class="mut" style="margin-top:6px">시각은 1시간봉 시작 시각(KST), 종가는 그 시간 끝 가격 · 최근 24건 표시</div></div>
-  <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
+  <div class="card"><details><summary style="font-weight:700">최근 리포트</summary>${hs.length?hs.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</details></div>`;
 }
 let HR={};
 const loadHr=async a=>{try{const rs=await fetch(`prices_${a.name}.csv?t=`+Date.now());if(!rs.ok)throw 0;HR[a.name]=(await rs.text()).trim().split("\n").slice(1).map(l=>l.split(","))}catch(e){HR[a.name]=[]}};
