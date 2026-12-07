@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-1시간 리포트 봇 (GitHub Actions 1회 실행형) — 환경변수 ASSET=SOXL 또는 ASSET=BTC 로 종목 선택
-- 데이터: Binance 선물(SOXLUSDT/BTCUSDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
+1시간 리포트 봇 (GitHub Actions) — SOXL·BTC·ETH·UNI·MORPHO·NEAR·AVAX
+- 데이터: Binance 선물(…USDT)을 Coinalyze API로 수신. 실패하면 Yahoo로 대체
 - 15분/1시간/4시간/일봉/주봉 각각 [매수 / 매도 / 중립] 판정 + VWMA·볼린저밴드·당일 VWAP(오전 9시~) 표시 (확정봉 기준)
-- 매시 SEND_MIN분(기본 25분) 이후 첫 실행에서 시간당 1회만 텔레그램 전송 + 실행마다 docs/ 화면 갱신
-종목 추가: 아래 ASSETS에 한 줄 추가
+- 종목마다 정해진 분(KST)에 텔레그램 전송, 못 보냈으면 다음 확인 때 자동 재전송 + 실행마다 docs/ 화면 갱신
+- 종목 추가·발송 시각 변경: 아래 ALL_ASSETS 수정 (mins = 발송 분)
 """
 import datetime as dt
 import json
@@ -18,12 +18,17 @@ import pandas as pd
 import requests
 
 # ───────── 종목 / 파라미터 ─────────
-ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대체 티커, stock=미국 주식 시간 적용 여부
-    {"name": "SOXL", "cz": "SOXLUSDT", "yf": "SOXL", "stock": True},
-    {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False},
+ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대체 티커, stock=미국 주식 시간 적용 여부, mins=발송 분(KST)
+    {"name": "SOXL", "cz": "SOXLUSDT", "yf": "SOXL", "stock": True, "mins": (7,)},
+    {"name": "BTC", "cz": "BTCUSDT", "yf": "BTC-USD", "stock": False, "mins": (7, 22, 37, 52)},   # 15분마다
+    {"name": "ETH", "cz": "ETHUSDT", "yf": "ETH-USD", "stock": False, "mins": (22, 52)},
+    {"name": "UNI", "cz": "UNIUSDT", "yf": "UNI-USD", "stock": False, "mins": (22,)},
+    {"name": "MORPHO", "cz": "MORPHOUSDT", "yf": "MORPHO-USD", "stock": False, "mins": (37,)},
+    {"name": "NEAR", "cz": "NEARUSDT", "yf": "NEAR-USD", "stock": False, "mins": (37,)},
+    {"name": "AVAX", "cz": "AVAXUSDT", "yf": "AVAX-USD", "stock": False, "mins": (52,)},
 ]
-ASSETS = [a for a in ALL_ASSETS if a["name"] in os.getenv("ASSET", "SOXL").split(",")]
-SEND_MIN = int(os.getenv("SEND_MIN", "7"))        # 매시 이 분(KST)에 리포트 전송 (못 보냈으면 다음 확인 때 자동 재전송)
+_only = os.getenv("ASSET", "")                      # (선택) 환경변수 ASSET=SOXL,BTC 로 일부만 실행
+ASSETS = [a for a in ALL_ASSETS if not _only or a["name"] in _only.split(",")]
 RSI_N, ATR_N, VOL_N, VWMA_N = 14, 14, 20, 20   # VWMA_N: 거래량가중이동평균 기간
 PIVOT_W = 5        # 스윙 고/저점 좌우 봉 수
 ZONE_ATR = 1.0     # 지지/저항 '근접' 기준 (해당 봉 ATR 배수)
@@ -95,7 +100,7 @@ CZ_IV = {"15m": "15min", "1h": "1hour", "4h": "4hour", "1d": "daily"}   # 주봉
 
 
 def from_coinalyze():
-    """{종목명: (타임프레임별 DataFrame, 출처)}"""
+    """{종목명: (타임프레임별 DataFrame, 출처)} — Coinalyze에 없는 종목은 결과에서 빠짐"""
     if not CZ_KEY:
         raise RuntimeError("COINALYZE_KEY 없음")
     h = {"api_key": CZ_KEY}
@@ -108,26 +113,34 @@ def from_coinalyze():
         sym = f"{a['cz']}_PERP.A"                      # .A = Binance 무기한 선물
         if sym not in names:
             c = [m["symbol"] for m in markets if m.get("symbol_on_exchange") == a["cz"]]
-            sym = next((x for x in c if x.endswith(".A")), c[0] if c else None)
-        if not sym:
-            raise RuntimeError(f"Coinalyze에서 {a['cz']}를 못 찾음")
-        syms[a["name"]] = sym
+            sym = next((x for x in c if x.endswith(".A")), None)
+        if sym:
+            syms[a["name"]] = sym
+        else:
+            print(f"Coinalyze(바이낸스)에서 {a['cz']}를 못 찾음 → 야후로 대체", flush=True)
+    if not syms:
+        raise RuntimeError("Coinalyze에서 종목을 하나도 못 찾음")
     now, frames = int(time.time()), {n: {} for n in syms}
     for key, iv in CZ_IV.items():
-        r = requests.get(f"{CZ}/ohlcv-history", headers=h, timeout=20,
+        r = requests.get(f"{CZ}/ohlcv-history", headers=h, timeout=30,
                          params={"symbols": ",".join(syms.values()), "interval": iv,
                                  "from": now - (1600 if key == "1d" else 500) * SEC[key], "to": now})
         r.raise_for_status()
         by_sym = {x["symbol"]: x["history"] for x in r.json()}
         for n, sym in syms.items():
+            if not by_sym.get(sym):
+                frames[n] = None
+                continue
+            if frames[n] is None:
+                continue
             df = pd.DataFrame(by_sym[sym]).rename(
                 columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
             df.index = pd.to_datetime(df.t, unit="s", utc=True)
             df = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
             # 상장 기간이 짧아 일봉이 부족하면(주봉 지표 불가) 야후 장기 일봉으로 대체
             frames[n][key] = None if (key == "1d" and len(df) < 300) else df
-    return {n: (frames[n], f"Binance {a['cz']} via Coinalyze")
-            for a in ASSETS for n in [a["name"]]}
+    return {a["name"]: (frames[a["name"]], f"Binance {a['cz']} via Coinalyze")
+            for a in ASSETS if frames.get(a["name"])}
 
 
 def from_yahoo(a):
@@ -161,19 +174,24 @@ def finish(a, fr, src):
 
 
 def load_all():
+    """종목별 데이터. Coinalyze에 없거나 실패한 종목만 야후로 대체"""
+    note = ""
     try:
-        out = from_coinalyze()
-        return {a["name"]: finish(a, *out[a["name"]]) for a in ASSETS}
+        got = from_coinalyze()
     except Exception as e:
         print("Coinalyze 실패 → Yahoo로 대체:", e, flush=True)
-        note, out = f" ← Coinalyze 실패: {str(e)[:80]}", {}
-        for a in ASSETS:
-            try:
-                fr, src = from_yahoo(a)
-                out[a["name"]] = finish(a, fr, src + note)
-            except Exception as e2:
-                print(a["name"], "Yahoo도 실패:", e2, flush=True)
-        return out
+        got, note = {}, f" ← Coinalyze 실패: {str(e)[:80]}"
+    out = {}
+    for a in ASSETS:
+        if a["name"] in got:
+            out[a["name"]] = finish(a, *got[a["name"]])
+            continue
+        try:
+            fr, src = from_yahoo(a)
+            out[a["name"]] = finish(a, fr, src + (note or " ← Coinalyze에 없음"))
+        except Exception as e2:
+            print(a["name"], "Yahoo도 실패:", e2, flush=True)
+    return out
 
 
 def closed(df, key):
@@ -384,8 +402,8 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 .bar b{position:absolute;top:0;width:1px;height:8px;background:#8b949e}
 .bar i{position:absolute;top:-3px;width:5px;height:14px;background:#fff;border-radius:3px}
 .msg{white-space:pre-wrap;font-size:13px;border-top:1px solid #30363d;padding:8px 0}
-.tabs{display:flex;gap:8px;margin-bottom:10px}
-.tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.tabs button{flex:1 0 22%;padding:10px;border:0;border-radius:10px;background:var(--card);color:var(--mut);font-size:15px;font-weight:700}
 .tabs button.on{background:#238636;color:#fff}
 .tb{width:100%;border-collapse:collapse;font-size:14px}.tb th{color:var(--mut);font-weight:400;font-size:12px;text-align:left;padding:4px 2px}
 .tb td{padding:8px 2px;border-top:1px solid #30363d}.tb small{color:var(--mut);margin-left:2px;font-size:11px}
@@ -402,6 +420,7 @@ const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><
 let D=null,sel=0;
 function render(){
   const app=document.getElementById("app"),a=D.assets[sel],o=V[a.overall];
+  const hs=D.history.filter(h=>!h.name||h.name===a.name);
   app.innerHTML=`
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
   <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
@@ -425,7 +444,7 @@ function render(){
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
   ${(HR[a.name]||[]).slice(-24).reverse().map(r=>{const o=+r[1],c=+r[4],q=(c/o-1)*100;return `<tr><td>${r[0].slice(5)}</td><td>${fp(c)}</td><td style="color:${q>=0?"var(--g)":"var(--r)"}">${q>=0?"+":""}${q.toFixed(2)}%</td><td>${fv(+r[5])}</td></tr>`}).join("")||'<tr><td colspan="4" class="mut">기록 없음</td></tr>'}</table>
   <div class="mut" style="margin-top:6px">시각은 1시간봉 시작 시각(KST), 종가는 그 시간 끝 가격 · 최근 24건 표시</div></div>
-  <div class="card"><b>최근 리포트</b>${D.history.length?D.history.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</div>`;
+  <div class="card"><details><summary style="font-weight:700">최근 리포트</summary>${hs.length?hs.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</details></div>`;
 }
 let HR={};
 const loadHr=async a=>{try{const rs=await fetch(`prices_${a.name}.csv?t=`+Date.now());if(!rs.ok)throw 0;HR[a.name]=(await rs.text()).trim().split("\n").slice(1).map(l=>l.split(","))}catch(e){HR[a.name]=[]}};
@@ -438,53 +457,91 @@ load();setInterval(load,60000);
 
 
 # ───────── 실행 ─────────
-def send(msg):
+def token_for(a):
+    """SOXL은 기본 봇, 코인은 BTC_TG_TOKEN(별도 봇)이 있으면 그 봇으로 전송"""
+    return TG_TOKEN if a["stock"] else (os.getenv("BTC_TG_TOKEN") or TG_TOKEN)
+
+
+def send(msg, token=None):
     """텔레그램 전송 → (시각, 성공여부). 토큰이 없으면 화면 출력만 하고 성공으로 처리"""
+    token = token or TG_TOKEN
     stamp = dt.datetime.now(KST).strftime("%m-%d %H:%M")
     print(f"[{stamp} KST]\n{msg}\n", flush=True)
-    if not (TG_TOKEN and TG_CHAT):
+    if not (token and TG_CHAT):
         return stamp, True
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                          data={"chat_id": TG_CHAT, "text": msg, "parse_mode": "HTML"}, timeout=15)
-        if r.status_code != 200:
+    for attempt in range(2):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                              data={"chat_id": TG_CHAT, "text": msg, "parse_mode": "HTML"}, timeout=15)
+            if r.status_code == 200:
+                return stamp, True
             print("텔레그램 응답 오류:", r.status_code, r.text[:200], flush=True)
-        return stamp, r.status_code == 200
-    except Exception as e:
-        print("텔레그램 전송 오류:", e, flush=True)
-        return stamp, False
+            if r.status_code == 429 and attempt == 0:          # 너무 빠른 전송 → 잠깐 기다렸다가 1회 재시도
+                try:
+                    wait = int(r.json()["parameters"]["retry_after"])
+                except Exception:
+                    wait = 5
+                time.sleep(min(wait, 30))
+                continue
+            return stamp, False
+        except Exception as e:
+            print("텔레그램 전송 오류:", e, flush=True)
+            return stamp, False
+    return stamp, False
+
+
+def due_label(a, n):
+    """종목의 가장 최근에 지나간 발송 기준시각 (mins 중 최신)"""
+    marks = []
+    for m_ in a["mins"]:
+        t = n.replace(minute=m_, second=0, microsecond=0)
+        marks.append(t if n >= t else t - dt.timedelta(hours=1))
+    return max(marks).strftime("%m-%d %H:%M")
 
 
 def run_once(force=False):
-    """한 번 확인: 데이터 갱신·가격 기록·화면 갱신, 보낼 때가 됐으면 전송. 전송 실패 시 False"""
+    """한 번 확인: 데이터 갱신·가격 기록·화면 갱신, 종목별로 보낼 때가 됐으면 전송(force=전체 즉시 전송).
+    전송 실패가 있으면 False"""
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    lm = state.get("last_mark")
+    lm = lm if isinstance(lm, dict) else ({"SOXL": lm} if isinstance(lm, str) else {})
     data = load_all()
-    results = [analyze(a, *data[a["name"]]) for a in ASSETS if a["name"] in data]
+    results = []
+    for a in ASSETS:
+        if a["name"] in data:
+            try:
+                results.append(analyze(a, *data[a["name"]]))
+            except Exception as e:
+                print(f"[{a['name']}] 분석 실패:", e, flush=True)
     if not results:
         raise RuntimeError("모든 종목 데이터 수신 실패")
     n = dt.datetime.now(KST)
     now = n.strftime("%m-%d %H:%M KST")
-    for a in ASSETS:                           # 매시간 가격 기록 (1시간봉 시가·고가·저가·종가·거래량)
-        if a["name"] in data and "1h" in data[a["name"]][0]:
-            try:
-                log_hourly(a, data[a["name"]][0]["1h"], data[a["name"]][1])
-            except Exception as e:
-                print("가격 기록 실패:", e, flush=True)
-    mark = n.replace(minute=SEND_MIN, second=0, microsecond=0)   # 가장 최근에 지나간 'SEND_MIN분' 기준 시각
-    if n < mark:
-        mark -= dt.timedelta(hours=1)
-    label = mark.strftime("%m-%d %H:%M")
+    by_name = {a["name"]: a for a in ASSETS}
+    for r in results:                          # 매시간 가격 기록 (1시간봉 시가·고가·저가·종가·거래량)
+        a = by_name[r["name"]]
+        try:
+            log_hourly(a, data[a["name"]][0]["1h"], data[a["name"]][1])
+        except Exception as e:
+            print(f"[{a['name']}] 가격 기록 실패:", e, flush=True)
 
-    history, sent_ok = state.get("history", []), True
-    # 이번 기준시각(매시 SEND_MIN분)의 리포트를 아직 못 보냈으면 전송 (실패하면 기록하지 않아 다음에 재시도)
-    if force or state.get("last_mark") != label:
-        msg = f"⏰ {'·'.join(r['name'] for r in results)} 1시간 리포트 ({now})\n\n" + "\n\n".join(report(r) for r in results)
-        stamp, sent_ok = send(msg)
-        if sent_ok:
-            history.insert(0, {"t": stamp, "msg": msg})
-            if not force:
-                state["last_mark"] = label
-    state["history"] = history[:8]
+    history, sent_ok, first = state.get("history", []), True, True
+    for r in results:
+        a = by_name[r["name"]]
+        label = due_label(a, n)
+        if force or lm.get(a["name"]) != label:   # 이번 기준시각 리포트를 아직 못 보냈으면 전송 (실패하면 기록 안 함)
+            if not first:
+                time.sleep(1.1)                    # 텔레그램 전송 간격 (연속 전송 제한 방지)
+            first = False
+            msg = f"⏰ {a['name']} 1시간 리포트 ({now})\n\n" + report(r)
+            stamp, ok = send(msg, token_for(a))
+            if ok:
+                history.insert(0, {"t": stamp, "name": a["name"], "msg": msg})
+                if not force:
+                    lm[a["name"]] = label
+            else:
+                sent_ok = False
+    state["last_mark"], state["history"] = lm, history[:40]
 
     os.makedirs(DOCS, exist_ok=True)
     with open(os.path.join(DOCS, "data.json"), "w", encoding="utf-8") as f:
@@ -497,18 +554,7 @@ def run_once(force=False):
 
 
 # ───────── 상시 실행(루프) 모드: GitHub Actions 한 번 실행이 약 5시간 30분 동안 계속 확인 ─────────
-JOBS = [
-    {"asset": "SOXL", "state": "state.json", "docs": "docs", "token": os.getenv("TG_TOKEN")},
-    {"asset": "BTC", "state": "state_btc.json", "docs": "docs/btc",
-     "token": os.getenv("BTC_TG_TOKEN") or os.getenv("TG_TOKEN")},
-]
-WAKE_MINUTES = (SEND_MIN, (SEND_MIN + 30) % 60)   # 매시 7분(발송) + 37분(화면 갱신·미발송 백업)
-
-
-def configure(job):
-    global ASSETS, STATE, DOCS, TG_TOKEN
-    ASSETS = [a for a in ALL_ASSETS if a["name"] == job["asset"]]
-    STATE, DOCS, TG_TOKEN = job["state"], job["docs"], job["token"]
+WAKE_MINUTES = sorted({m for a in ALL_ASSETS for m in a["mins"]})   # 종목별 발송 분 전부 (기본 7·22·37·52)
 
 
 def git_save():
@@ -540,16 +586,14 @@ def sleep_until_next_wake(end):
 def loop(minutes):
     end = time.time() + minutes * 60
     while True:
-        for job in JOBS:
-            configure(job)
-            for attempt in range(3):          # 데이터·전송 실패 시 1분 간격으로 재시도
-                try:
-                    if run_once():
-                        break
-                except Exception as e:
-                    print(f"[{job['asset']}] 오류:", e, flush=True)
-                if attempt < 2:
-                    time.sleep(60)
+        for attempt in range(3):              # 데이터·전송 실패 시 1분 간격으로 재시도
+            try:
+                if run_once():
+                    break
+            except Exception as e:
+                print("오류:", e, flush=True)
+            if attempt < 2:
+                time.sleep(60)
         git_save()
         if time.time() >= end:
             return
@@ -559,18 +603,11 @@ def loop(minutes):
 
 
 def main():
-    force = os.getenv("FORCE") == "true"   # 테스트: 시각·중복 무시하고 즉시 전송
+    force = os.getenv("FORCE") == "true"   # 테스트/바탕화면 버튼: 시각·중복 무시하고 전체 종목 즉시 전송
     loop_min = float(os.getenv("LOOP_MIN") or 0)
     if loop_min > 0:
         loop(loop_min)
-    elif os.getenv("RUN_ALL") == "1":      # SOXL·BTC 한 번씩
-        for job in JOBS:
-            configure(job)
-            try:
-                run_once(force)
-            except Exception as e:
-                print(f"[{job['asset']}] 오류:", e, flush=True)
-    else:                                  # 환경변수(ASSET 등)로 지정한 종목만 한 번
+    else:
         run_once(force)
 
 
