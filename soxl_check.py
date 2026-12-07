@@ -260,11 +260,11 @@ def judge(df):
         why.append("밴드 수축")
     vw = num(c.vwma)
     return {
-        "bb_up": num(c.bb_up), "bb_lo": num(c.bb_lo), "pb": num(pb, 0), "bw": num(c.bb_w * 100, 1), "bb_state": bb_state, "sqz": sqz,
+        "bb_up": num(c.bb_up), "bb_lo": num(c.bb_lo), "pb": num(pb, 2), "bw": num(c.bb_w * 100, 1), "bb_state": bb_state, "sqz": sqz,
         "vwma": vw, "vw_pos": None if vw is None else ("+" if price >= vw else "-"),
         "reason": " · ".join(why[1:]),
         "sup_tag": s_tag if s else "", "res_tag": r_tag if r else "",
-        "verdict": verdict, "price": num(price), "rsi": num(c.rsi, 0), "rvol": num(c.rvol, 1),
+        "verdict": verdict, "price": num(price), "rsi": num(c.rsi, 2), "rvol": num(c.rvol, 1),
         "sup": num(s), "res": num(r), "why": " · ".join(why),
         "bar": c.name.astimezone(KST).strftime("%m-%d %H:%M"),
     }
@@ -330,60 +330,40 @@ def analyze(a, frames, source):
 
 
 def fp(p):
-    return "-" if p is None else (f"{p:.0f}" if p >= 1000 else f"{p:.1f}" if p >= 100 else f"{p:.2f}")
+    return "-" if p is None else f"{p:.2f}"
 
 
 def fv(v):
-    return f"{v / 1e6:.2f}M" if v >= 1e6 else f"{v / 1e3:.1f}K" if v >= 1e3 else f"{v:.0f}"
+    return f"{v / 1e6:.2f}M" if v >= 1e6 else f"{v / 1e3:.2f}K" if v >= 1e3 else f"{v:.2f}"
 
 
 def table(r):
-    """고정폭(영문/숫자만) 표 — 텔레그램 <pre>에서 줄이 맞도록"""
-    rows = [f"{'TF':<3} {'SIG':<4} {'RSI':>3} {'VWMA':<6} {'SUP':<9} {'RES':<9}"]
+    """표 하나: 신호·RSI·VWMA·지지/저항·볼린저(%B·상단·하단). 열 폭은 내용에 맞춰 자동 조정(영문·숫자만)"""
+    head = ["TF", "SIG", "RSI", "VWMA", "SUP", "RES", "%B", "UPPER", "LOWER"]
+    rows = [head]
     for t in r["tf"]:
         sig = {"BUY": "BUY", "SELL": "SELL"}.get(t["verdict"], "--")
-        rs = "-" if t["rsi"] is None else str(int(t["rsi"]))
-        sup = fp(t["sup"]) + t["sup_tag"] if t["sup"] else "-"
-        res = fp(t["res"]) + t["res_tag"] if t["res"] else "-"
-        vw = fp(t["vwma"]) + t["vw_pos"] if t["vwma"] else "-"
-        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {sig:<4} {rs:>3} {vw:<6} {sup:<9} {res:<9}".rstrip())
-    return "\n".join(rows)
-
-
-def bb_table(r):
-    rows = [f"{'TF':<3} {'%B':>3} {'BW%':>4} {'UPPER':<7} {'LOWER':<7} STATE"]
-    for t in r["tf"]:
-        pb = "-" if t["pb"] is None else str(int(t["pb"]))
-        bw = "-" if t["bw"] is None else f"{t['bw']:.1f}"
-        up = fp(t["bb_up"]) if t["bb_up"] else "-"
-        lo = fp(t["bb_lo"]) if t["bb_lo"] else "-"
-        rows.append(f"{t['key'] + ('*' if t['ref'] else ''):<3} {pb:>3} {bw:>4} {up:<7} {lo:<7} "
-                    f"{t['bb_state']}{'+SQZ' if t['sqz'] else ''}".rstrip())
-    return "\n".join(rows)
+        vw = "-" if t["vwma"] is None else f"{t['vwma']:.2f}{t['vw_pos']}"
+        rows.append([t["key"] + ("*" if t["ref"] else ""), sig, fp(t["rsi"]), vw, fp(t["sup"]), fp(t["res"]),
+                     fp(t["pb"]), fp(t["bb_up"]), fp(t["bb_lo"])])
+    w = [max(len(x[i]) for x in rows) for i in range(len(head))]
+    return "\n".join(" ".join(c.ljust(w[i]) if i < 2 else c.rjust(w[i]) for i, c in enumerate(x)).rstrip()
+                     for x in rows)
 
 
 def report(r):
-    head = [f"━━ {r['name']} ━━ ${fp(r['price'])}", f"출처: {r['source']}"]
+    flow = " ← ".join(fp(x) for x in reversed(r.get("prev") or []))       # 현재가 ← 직전 알림 가격들
+    head = [f"━━ {r['name']} ━━ ${fp(r['price'])}" + (f" ← {flow}" if flow else "")]
+    if not r["source"].startswith("Binance"):          # 정상(바이낸스) 경로가 아닐 때만 출처 표시
+        head.append(f"출처: {r['source']}")
     if r["stock"] and not us_open():
-        head.append("🕒 미국장 마감 중 — 거래량 얇아 신뢰도 낮음")
+        head.append("🕒 미국장 마감 중")
     t0 = r.get("today")
-    if t0:   # 오전 9시(KST)부터 누적, 매일 9시에 리셋
-        head.append(f"📅 오늘 09시~ 누적 {t0['chg']:+.2f}% (시 {fp(t0['open'])} → 현 {fp(t0['last'])})")
-        head.append(f"   고 {fp(t0['high'])} · 저 {fp(t0['low'])} · 거래량 {fv(t0['vol'])}")
-        if t0.get("vwap") is not None:
-            head.append(f"   VWAP {fp(t0['vwap'])} · 현재가 {abs(t0['vwap_dev']):.2f}% {'위' if t0['vwap_dev'] >= 0 else '아래'}")
-    notes = [f"{ICON[t['verdict']]} {t['name']}{'(참고)' if t['ref'] else ''}: {t['reason']}" for t in r["tf"]
-             if t["verdict"] != "NEUTRAL" or "보류" in t["reason"]]
-    final = f"종합(15m·1h·4h): {ICON[r['overall']]}" + (f" · {r['need']}개 이상 일치 시 매수/매도" if r["overall"] == "MIXED" else "")
-    parts = ["\n".join(esc(x) for x in head),
-             "<pre>" + esc(table(r)) + "</pre>",
-             esc("VWMA 뒤 +는 현재가가 VWMA 위, -는 아래 · SUP/RES 표기: E=EMA, VW=VWMA, SW=스윙 고저\n* 일·주봉은 참고용 (종합 판단은 15m·1h·4h만 사용)"),
-             esc("볼린저밴드(20, 2σ): UPPER/LOWER=상단·하단 가격, %B 0=하단·100=상단, BW=밴드폭(%), SQZ=수축"),
-             "<pre>" + esc(bb_table(r)) + "</pre>"]
-    if notes:
-        parts.append(esc("\n".join(notes)))
-    parts.append(esc(final))
-    return "\n".join(parts)
+    if t0:                                             # 오전 9시(KST)부터 누적, 매일 9시에 리셋
+        head.append(f"📅 09시~ {t0['chg']:+.2f}% · 시 {fp(t0['open'])} → 현 {fp(t0['last'])}")
+        head.append(f"고 {fp(t0['high'])} · 저 {fp(t0['low'])} · VWAP {fp(t0['vwap'])} · 거래량 {fv(t0['vol'])}")
+    final = f"종합(15m·1h·4h): {ICON[r['overall']]}"
+    return "\n".join(esc(x) for x in head) + "\n<pre>" + esc(table(r)) + "</pre>\n" + esc(final)
 
 
 # ───────── 모바일 화면 (docs/index.html) ─────────
@@ -411,8 +391,8 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
 const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
-const fp=p=>p==null?"-":(p>=1000?String(Math.round(p)):p.toFixed(2));
-const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(1)+"K":String(Math.round(v));
+const fp=p=>p==null?"-":Number(p).toFixed(2);
+const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(2)+"K":Number(v).toFixed(2);
 const spark=(s,up,v)=>{if(!s||s.length<2)return"";const all=v?s.concat(v):s,lo=Math.min(...all),hi=Math.max(...all),W=300,H=60,r=(hi-lo)||1;
   const pl=(arr,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}"${dash?' stroke-dasharray="4 3"':''} points="${arr.map((y,i)=>`${(i/(arr.length-1)*W).toFixed(1)},${(H-(y-lo)/r*H).toFixed(1)}`).join(" ")}"/>`;
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0">${v?pl(v,"#d29922",1.5,true):""}${pl(s,up?"#3fb950":"#f85149",2,false)}</svg>`};
@@ -423,22 +403,18 @@ function render(){
   const hs=D.history.filter(h=>!h.name||h.name===a.name);
   app.innerHTML=`
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
-  <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${a.price.toLocaleString()}</h1>
+  <div class="card"><div class="mut">${a.name} · ${a.source}</div><h1>$${fp(a.price)}</h1>${a.prev&&a.prev.length?`<div class="mut" style="margin-top:4px">직전 ${a.prev.map(fp).reverse().join(" ← ")}</div>`:""}
+    ${a.prev&&a.prev.length?`<div class="mut" style="margin-top:4px">직전 ${a.prev.slice().reverse().map(fp).join(" ← ")}</div>`:""}
     <span class="badge" style="background:${o[1]};margin-top:8px">종합 ${o[0]}</span><span class="mut" style="margin-left:6px">15분·1시간·4시간 기준</span>
     <div class="mut" style="margin-top:8px">업데이트 ${D.updated} · 1시간마다 갱신 · 확정봉 기준</div></div>
-  ${a.today?`<div class="card"><div class="row"><b>오늘 누적 <span class="mut" style="font-weight:400">(${a.today.since} KST~, 매일 9시 리셋)</span></b><b style="color:${a.today.chg>=0?"var(--g)":"var(--r)"}">${a.today.chg>=0?"+":""}${a.today.chg}%</b></div>
+  ${a.today?`<div class="card"><div class="row"><b>오늘 누적 <span class="mut" style="font-weight:400">(${a.today.since} KST~, 매일 9시 리셋)</span></b><b style="color:${a.today.chg>=0?"var(--g)":"var(--r)"}">${a.today.chg>=0?"+":""}${fp(a.today.chg)}%</b></div>
     ${spark(a.today.series,a.today.chg>=0,a.today.vseries)}
     <div class="row"><span class="mut">시가 → 현재</span><b>${fp(a.today.open)} → ${fp(a.today.last)}</b></div>
     <div class="row"><span class="mut">고가 / 저가</span><b>${fp(a.today.high)} / ${fp(a.today.low)}</b></div>
-    ${a.today.vwap!=null?`<div class="row"><span class="mut">VWAP (9시~, 점선)</span><b>${fp(a.today.vwap)} <small style="color:${a.today.vwap_dev>=0?"var(--g)":"var(--r)"}">현재가 ${a.today.vwap_dev>=0?"+":""}${a.today.vwap_dev}%</small></b></div>`:""}
+    ${a.today.vwap!=null?`<div class="row"><span class="mut">VWAP (9시~, 점선)</span><b>${fp(a.today.vwap)} <small style="color:${a.today.vwap_dev>=0?"var(--g)":"var(--r)"}">현재가 ${a.today.vwap_dev>=0?"+":""}${fp(a.today.vwap_dev)}%</small></b></div>`:""}
     <div class="row"><span class="mut">누적 거래량</span><b>${fv(a.today.vol)}</b></div></div>`:""}
-  <div class="card"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>VWMA</th><th>지지</th><th>저항</th></tr>
-  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${t.rsi??"-"}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}<small>${t.sup_tag}</small></td><td>${fp(t.res)}<small>${t.res_tag}</small></td></tr>`).join("")}</table>
-  <div class="mut" style="margin-top:8px">VWMA ▲=현재가가 위 ▼=아래 · 지지/저항 E=EMA VW=VWMA SW=스윙 고저 · 일봉·주봉은 참고용(종합 판단 제외)</div></div>
-  <div class="card"><b>볼린저밴드 <span class="mut" style="font-weight:400">(20, 2σ)</span></b>
-  <table class="tb"><tr><th>봉</th><th>상단</th><th>하단</th><th>%B</th><th>폭</th><th>상태</th></tr>
-  ${a.tf.map(t=>{const S={ABOVE:"상단 이탈",UPPER:"상단 근접",MID:"중간",LOWER:"하단 근접",BELOW:"하단 이탈"};const c=t.pb==null?"":(t.pb>=80?"var(--r)":t.pb<=20?"var(--g)":"");return `<tr><td><b>${t.name}</b></td><td>${fp(t.bb_up)}</td><td>${fp(t.bb_lo)}</td><td style="color:${c}">${t.pb??"-"}</td><td>${t.bw??"-"}%</td><td>${S[t.bb_state]||"-"}${t.sqz?' <small style="color:#d29922">수축</small>':""}</td></tr>`}).join("")}</table>
-  <div class="mut" style="margin-top:8px">상단·하단=밴드 가격 · %B: 0=하단 밴드, 100=상단 밴드 · 상단 근접은 과열, 하단 근접은 과매도 참고 · 수축=밴드폭이 최근 120봉 중 하위 20%</div></div>
+  <div class="card"><div style="overflow-x:auto"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>VWMA</th><th>지지</th><th>저항</th><th>%B</th><th>상단</th><th>하단</th></tr>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${fp(t.rsi)}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}</td><td>${fp(t.res)}</td><td>${fp(t.pb)}</td><td>${fp(t.bb_up)}</td><td>${fp(t.bb_lo)}</td></tr>`).join("")}</table></div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
@@ -490,13 +466,29 @@ def send(msg, token=None):
     return stamp, False
 
 
-def due_label(a, n):
+def due_mark(a, n):
     """종목의 가장 최근에 지나간 발송 기준시각 (mins 중 최신)"""
     marks = []
     for m_ in a["mins"]:
         t = n.replace(minute=m_, second=0, microsecond=0)
         marks.append(t if n >= t else t - dt.timedelta(hours=1))
-    return max(marks).strftime("%m-%d %H:%M")
+    return max(marks)
+
+
+def due_label(a, n):
+    return due_mark(a, n).strftime("%m-%d %H:%M")
+
+
+def prev_marks(a, mark, k=4):
+    """mark 이전의 발송 기준시각 k개 (오래된 것 → 최근 순)"""
+    ts = {mark.replace(minute=m_) - dt.timedelta(hours=h) for h in range(8) for m_ in a["mins"]}
+    return sorted(t for t in ts if t < mark)[-k:]
+
+
+def price_at(df15, t):
+    """t 시각 직전에 마감된 15분봉 종가 (저장된 직전 가격이 모자랄 때 쓰는 근사값)"""
+    d = df15[df15.index + pd.Timedelta(minutes=15) <= pd.Timestamp(t)]
+    return None if d.empty else float(d.Close.iloc[-1])
 
 
 def run_once(force=False):
@@ -518,6 +510,14 @@ def run_once(force=False):
     n = dt.datetime.now(KST)
     now = n.strftime("%m-%d %H:%M KST")
     by_name = {a["name"]: a for a in ASSETS}
+    pxs = state.get("pxs", {})                 # 종목별 직전 정규 알림 때의 가격 (오래된 것 → 최신)
+    for r in results:
+        prev = pxs.get(r["name"], [])[-4:]
+        if len(prev) < 4:                      # 아직 모자라면(처음 몇 시간) 15분봉 종가로 앞쪽을 근사해서 채움
+            a = by_name[r["name"]]
+            old = [price_at(data[r["name"]][0]["15m"], t) for t in prev_marks(a, due_mark(a, n))[:4 - len(prev)]]
+            prev = [round(x, 2) for x in old if x is not None] + prev
+        r["prev"] = prev
     for r in results:                          # 매시간 가격 기록 (1시간봉 시가·고가·저가·종가·거래량)
         a = by_name[r["name"]]
         try:
@@ -539,9 +539,10 @@ def run_once(force=False):
                 history.insert(0, {"t": stamp, "name": a["name"], "msg": msg})
                 if not force:
                     lm[a["name"]] = label
+                    pxs[a["name"]] = (pxs.get(a["name"], []) + [r["price"]])[-8:]
             else:
                 sent_ok = False
-    state["last_mark"], state["history"] = lm, history[:40]
+    state["last_mark"], state["history"], state["pxs"] = lm, history[:40], pxs
 
     os.makedirs(DOCS, exist_ok=True)
     with open(os.path.join(DOCS, "data.json"), "w", encoding="utf-8") as f:
