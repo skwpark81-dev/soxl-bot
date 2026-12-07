@@ -5,9 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: "테스트 (지금 바로 SOXL·BTC 리포트 1회 전송)"
+        description: "바탕화면 버튼/테스트 (지금 바로 선택한 종목만 1회 발송)"
         type: boolean
         default: false
+      assets:
+        description: "발송할 종목 (쉼표로 구분, 비우면 전체)"
+        type: string
+        default: ""
 permissions:
   contents: write
   actions: write
@@ -27,12 +31,12 @@ jobs:
       - run: |
           git config user.name bot
           git config user.email bot@users.noreply.github.com
-      - name: 테스트 (1회)
+      - name: 선택 종목 1회 발송
         if: ${{ github.event.inputs.test == 'true' }}
         run: python soxl_check.py
         env:
-          RUN_ALL: "1"
           FORCE: "true"
+          ASSET: ${{ github.event.inputs.assets }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           BTC_TG_TOKEN: ${{ secrets.BTC_TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
