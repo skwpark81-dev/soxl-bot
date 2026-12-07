@@ -1,60 +1,77 @@
 <!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#0d1117">
-<title>전체 리포트</title>
+<title>종목 선택 발송</title>
 <style>
 :root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mut:#8b949e;--g:#3fb950;--r:#f85149}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--tx);font:16px -apple-system,system-ui,sans-serif}
-.box{width:100%;max-width:420px;background:var(--card);border-radius:16px;padding:22px;text-align:center}
-h1{font-size:22px;margin:0 0 6px}.mut{color:var(--mut);font-size:13px;line-height:1.5}
+.box{width:100%;max-width:420px;background:var(--card);border-radius:16px;padding:22px}
+h1{font-size:22px;margin:0 0 4px;text-align:center}.mut{color:var(--mut);font-size:13px;line-height:1.5;text-align:center}
+#list{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+.it{display:flex;align-items:center;gap:10px;padding:14px;border:1px solid #30363d;border-radius:12px;background:#0d1117;font-weight:700;font-size:17px}
+.it input{width:22px;height:22px;accent-color:#238636}
+.row{display:flex;justify-content:space-between;margin-top:12px}
+.row button{width:auto;margin:0;padding:8px 14px;background:#21262d;font-size:14px;font-weight:600}
 button{width:100%;padding:16px;border:0;border-radius:12px;background:#238636;color:#fff;font-size:18px;font-weight:700;margin-top:16px}
 button:disabled{opacity:.5}
-input{width:100%;padding:14px;border-radius:10px;border:1px solid #30363d;background:#0d1117;color:var(--tx);font-size:15px;margin-top:14px}
-#st{margin-top:16px;font-size:15px;min-height:44px;line-height:1.5}
+input[type=password]{width:100%;padding:14px;border-radius:10px;border:1px solid #30363d;background:#0d1117;color:var(--tx);font-size:15px;margin-top:14px}
+#st{margin-top:16px;font-size:15px;min-height:44px;line-height:1.5;text-align:center}
 a{color:#58a6ff;font-size:12px}
 </style></head><body><div class="box">
-<h1>📨 전체 리포트</h1>
-<div class="mut">열면 SOXL·BTC·ETH·UNI·MORPHO·NEAR·AVAX 리포트를<br>지금 바로 텔레그램으로 한꺼번에 보냅니다</div>
+<h1>📨 종목 선택 발송</h1>
+<div class="mut">체크한 종목만 지금 바로 텔레그램으로 보냅니다</div>
 <div id="setup" hidden>
   <input id="tk" type="password" placeholder="GitHub 토큰 붙여넣기" autocomplete="off">
   <button id="save">토큰 저장</button>
   <div class="mut" style="margin-top:10px">토큰은 이 폰의 브라우저에만 저장돼요 (soxl-bot 저장소 전용, Actions 읽기/쓰기 권한)</div>
 </div>
 <div id="main" hidden>
-  <button id="go">📨 전체 리포트 지금 받기</button>
-  <div style="margin-top:14px"><a href="#" id="reset">토큰 삭제</a></div>
+  <div id="list"></div>
+  <div class="row"><button id="all">전체 선택</button><button id="none">전체 해제</button></div>
+  <button id="go"></button>
+  <div style="margin-top:14px;text-align:center"><a href="#" id="reset">토큰 삭제</a></div>
 </div>
 <div id="st"></div>
 </div>
 <script>
-const REPO="skwpark81-dev/soxl-bot",WF="soxl.yml",KEY="gh_token",LAST="gh_last";
+const REPO="skwpark81-dev/soxl-bot",WF="soxl.yml",KEY="gh_token",SEL="gh_sel";
+const NAMES=["SOXL","BTC","ETH","UNI","MORPHO","NEAR","AVAX"];
 const $=id=>document.getElementById(id);
 const st=(t,c)=>{$("st").textContent=t;$("st").style.color=c||"var(--tx)"};
 const ERR={401:"토큰이 틀렸거나 만료됐어요 (토큰 삭제 후 다시 저장하세요)",
   403:"토큰 권한이 부족해요 — Actions를 Read and write로 설정하세요",
   404:"저장소나 워크플로를 못 찾았어요 (토큰이 soxl-bot 저장소용인지 확인하세요)",
-  422:"soxl.yml에 test 입력이 없어요 (최신 soxl.yml로 교체하세요)"};
+  422:"soxl.yml에 assets 입력이 없어요 (최신 soxl.yml로 교체하세요)"};
+let sel;
+try{const v=JSON.parse(localStorage.getItem(SEL));sel=Array.isArray(v)?NAMES.filter(n=>v.includes(n)):NAMES.slice()}catch(e){sel=NAMES.slice()}
+function save(){try{localStorage.setItem(SEL,JSON.stringify(sel))}catch(e){}}
+function label(){const g=$("go");g.textContent=sel.length?`📨 선택한 ${sel.length}종목 발송`:"종목을 선택하세요";g.disabled=!sel.length}
+function draw(){
+  $("list").innerHTML=NAMES.map(n=>`<label class="it"><input type="checkbox" value="${n}"${sel.includes(n)?" checked":""}><span>${n}</span></label>`).join("");
+  label();
+}
+$("list").onchange=e=>{const n=e.target.value;sel=NAMES.filter(x=>x===n?e.target.checked:sel.includes(x));save();label()};
+$("all").onclick=()=>{sel=NAMES.slice();save();draw()};
+$("none").onclick=()=>{sel=[];save();draw()};
 async function send(){
   const tk=localStorage.getItem(KEY);
   if(!tk){show();return}
+  if(!sel.length)return;
   $("go").disabled=true;st("요청 보내는 중…");
   try{
     const r=await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/${WF}/dispatches`,{
       method:"POST",
       headers:{Authorization:"Bearer "+tk,Accept:"application/vnd.github+json","Content-Type":"application/json"},
-      body:JSON.stringify({ref:"main",inputs:{test:"true"}})});
-    localStorage.setItem(LAST,String(Date.now()));
-    if(r.status===204)st("✅ 요청 완료! 약 1분 뒤 텔레그램으로 7개 리포트가 차례로 와요","var(--g)");
+      body:JSON.stringify({ref:"main",inputs:{test:"true",assets:sel.join(",")}})});
+    if(r.status===204)st(`✅ 요청 완료! ${sel.join("·")} 리포트가 약 1분 뒤 텔레그램으로 와요`,"var(--g)");
     else st(ERR[r.status]||("실패: HTTP "+r.status),"var(--r)");
   }catch(e){st("네트워크 오류예요. 연결을 확인하세요","var(--r)")}
-  $("go").disabled=false;
+  label();
 }
-function show(){const has=!!localStorage.getItem(KEY);$("setup").hidden=has;$("main").hidden=!has}
-$("save").onclick=()=>{const v=$("tk").value.trim();if(v){localStorage.setItem(KEY,v);$("tk").value="";show();st("저장했어요. 이제 아래 버튼을 누르면 됩니다")}};
+function show(){const has=!!localStorage.getItem(KEY);$("setup").hidden=has;$("main").hidden=!has;if(has)draw()}
+$("save").onclick=()=>{const v=$("tk").value.trim();if(v){localStorage.setItem(KEY,v);$("tk").value="";show();st("저장했어요. 보낼 종목을 체크하고 버튼을 누르세요")}};
 $("reset").onclick=e=>{e.preventDefault();localStorage.removeItem(KEY);show();st("토큰을 삭제했어요")};
 $("go").onclick=send;
 show();
-// 열자마자 자동 전송 (30초 안에 다시 열면 중복 방지로 건너뜀)
-if(localStorage.getItem(KEY)&&Date.now()-(Number(localStorage.getItem(LAST))||0)>30000)send();
 </script></body></html>
