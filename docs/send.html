@@ -1,7 +1,7 @@
 <!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#0d1117">
-<title>리포트 받기</title>
+<title>전체 리포트</title>
 <style>
 :root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mut:#8b949e;--g:#3fb950;--r:#f85149}
 *{box-sizing:border-box}
@@ -14,15 +14,15 @@ input{width:100%;padding:14px;border-radius:10px;border:1px solid #30363d;backgr
 #st{margin-top:16px;font-size:15px;min-height:44px;line-height:1.5}
 a{color:#58a6ff;font-size:12px}
 </style></head><body><div class="box">
-<h1>📨 SOXL·BTC 리포트</h1>
-<div class="mut">열면 지금 바로 텔레그램으로 리포트를 보냅니다</div>
+<h1>📨 전체 리포트</h1>
+<div class="mut">열면 SOXL·BTC·ETH·UNI·MORPHO·NEAR·AVAX 리포트를<br>지금 바로 텔레그램으로 한꺼번에 보냅니다</div>
 <div id="setup" hidden>
   <input id="tk" type="password" placeholder="GitHub 토큰 붙여넣기" autocomplete="off">
   <button id="save">토큰 저장</button>
   <div class="mut" style="margin-top:10px">토큰은 이 폰의 브라우저에만 저장돼요 (soxl-bot 저장소 전용, Actions 읽기/쓰기 권한)</div>
 </div>
 <div id="main" hidden>
-  <button id="go">📨 지금 리포트 받기</button>
+  <button id="go">📨 전체 리포트 지금 받기</button>
   <div style="margin-top:14px"><a href="#" id="reset">토큰 삭제</a></div>
 </div>
 <div id="st"></div>
@@ -45,7 +45,7 @@ async function send(){
       headers:{Authorization:"Bearer "+tk,Accept:"application/vnd.github+json","Content-Type":"application/json"},
       body:JSON.stringify({ref:"main",inputs:{test:"true"}})});
     localStorage.setItem(LAST,String(Date.now()));
-    if(r.status===204)st("✅ 요청 완료! 약 30~60초 뒤 텔레그램으로 리포트가 와요","var(--g)");
+    if(r.status===204)st("✅ 요청 완료! 약 1분 뒤 텔레그램으로 7개 리포트가 차례로 와요","var(--g)");
     else st(ERR[r.status]||("실패: HTTP "+r.status),"var(--r)");
   }catch(e){st("네트워크 오류예요. 연결을 확인하세요","var(--r)")}
   $("go").disabled=false;
@@ -58,4 +58,3 @@ show();
 // 열자마자 자동 전송 (30초 안에 다시 열면 중복 방지로 건너뜀)
 if(localStorage.getItem(KEY)&&Date.now()-(Number(localStorage.getItem(LAST))||0)>30000)send();
 </script></body></html>
-
