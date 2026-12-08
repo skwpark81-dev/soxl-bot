@@ -27,6 +27,7 @@ ALL_ASSETS = [  # name=표시명, cz=바이낸스 선물 심볼, yf=야후 대�
     {"name": "NEAR", "cz": "NEARUSDT", "yf": "NEAR-USD", "stock": False, "mins": (37,)},
     {"name": "AVAX", "cz": "AVAXUSDT", "yf": "AVAX-USD", "stock": False, "mins": (52,)},
 ]
+INT_ASSETS = ("BTC", "ETH")                  # 가격·지표를 소수점 없이 표시할 종목
 _only = os.getenv("ASSET", "")                      # (선택) 환경변수 ASSET=SOXL,BTC 로 일부만 실행
 ASSETS = [a for a in ALL_ASSETS if not _only or a["name"] in _only.split(",")]
 RSI_N, ATR_N, VOL_N, VWMA_N = 14, 14, 20, 20   # VWMA_N: 거래량가중이동평균 기간
@@ -324,46 +325,54 @@ def analyze(a, frames, source):
     need = len(voters) // 2 + 1                    # 과반이 같은 방향일 때만 종합 매수/매도
     overall = "BUY" if votes.count("BUY") >= need else "SELL" if votes.count("SELL") >= need else "MIXED"
     today = today_stats(frames["15m"])           # 진행 중인 봉까지 포함한 최신 가격
-    return {"name": a["name"], "stock": a["stock"], "price": today["last"] if today else tfs[0]["price"],
+    return {"name": a["name"], "stock": a["stock"], "dec": 0 if a["name"] in INT_ASSETS else 2, "price": today["last"] if today else tfs[0]["price"],
             "today": today, "source": source,
             "overall": overall, "need": need, "tf": tfs}
 
 
-def fp(p):
-    return "-" if p is None else f"{p:.2f}"
+def fp(p, d=2):
+    return "-" if p is None else f"{p:.{d}f}"
 
 
-def fv(v):
-    return f"{v / 1e6:.2f}M" if v >= 1e6 else f"{v / 1e3:.2f}K" if v >= 1e3 else f"{v:.2f}"
+def fv(v, d=2):
+    return f"{v / 1e6:.{d}f}M" if v >= 1e6 else f"{v / 1e3:.{d}f}K" if v >= 1e3 else f"{v:.{d}f}"
 
 
 def table(r):
-    """표 하나: 신호·RSI·VWMA·지지/저항·볼린저(%B·상단·하단). 열 폭은 내용에 맞춰 자동 조정(영문·숫자만)"""
-    head = ["TF", "SIG", "RSI", "VWMA", "SUP", "RES", "%B", "UPPER", "LOWER"]
-    rows = [head]
-    for t in r["tf"]:
-        sig = {"BUY": "BUY", "SELL": "SELL"}.get(t["verdict"], "--")
-        vw = "-" if t["vwma"] is None else f"{t['vwma']:.2f}{t['vw_pos']}"
-        rows.append([t["key"] + ("*" if t["ref"] else ""), sig, fp(t["rsi"]), vw, fp(t["sup"]), fp(t["res"]),
-                     fp(t["pb"]), fp(t["bb_up"]), fp(t["bb_lo"])])
-    w = [max(len(x[i]) for x in rows) for i in range(len(head))]
-    return "\n".join(" ".join(c.ljust(w[i]) if i < 2 else c.rjust(w[i]) for i, c in enumerate(x)).rstrip()
-                     for x in rows)
+    """표 하나 (가로=시간대, 세로=항목). 영문·숫자만 써서 텔레그램에서 열이 맞고 한 줄에 들어오게 함"""
+    d, tfs = r["dec"], r["tf"]
+    cols = [t["key"] + ("*" if t["ref"] else "") for t in tfs]
+    rows = [
+        ("SIG", [{"BUY": "BUY", "SELL": "SELL"}.get(t["verdict"], "--") for t in tfs]),
+        ("RSI", [fp(t["rsi"], 0) for t in tfs]),
+        ("VWMA", ["-" if t["vwma"] is None else fp(t["vwma"], d) + t["vw_pos"] for t in tfs]),
+        ("SUP", [fp(t["sup"], d) for t in tfs]),
+        ("RES", [fp(t["res"], d) for t in tfs]),
+        ("%B", [fp(t["pb"], 0) for t in tfs]),
+        ("UP", [fp(t["bb_up"], d) for t in tfs]),
+        ("LOW", [fp(t["bb_lo"], d) for t in tfs]),
+    ]
+    lw = max(len(n) for n, _ in rows)
+    w = [max(len(cols[i]), *(len(v[i]) for _, v in rows)) for i in range(len(cols))]
+    out = [" " * lw + "".join(" " + cols[i].rjust(w[i]) for i in range(len(cols)))]
+    out += [n.ljust(lw) + "".join(" " + v[i].rjust(w[i]) for i in range(len(cols))) for n, v in rows]
+    return "\n".join(out)
 
 
 def report(r):
-    flow = " ← ".join(fp(x) for x in reversed(r.get("prev") or []))       # 현재가 ← 직전 알림 가격들
-    head = [f"━━ {r['name']} ━━ ${fp(r['price'])}" + (f" ← {flow}" if flow else "")]
+    d = r["dec"]
+    flow = "".join(f" ←{fp(x, d)}" for x in reversed(r.get("prev") or []))      # 현재가 ←직전 알림 가격들
+    head = [f"<b>{esc(r['name'])}</b> ${fp(r['price'], d)}{flow}"]
     if not r["source"].startswith("Binance"):          # 정상(바이낸스) 경로가 아닐 때만 출처 표시
-        head.append(f"출처: {r['source']}")
+        head.append(esc(f"출처: {r['source']}"))
     if r["stock"] and not us_open():
         head.append("🕒 미국장 마감 중")
     t0 = r.get("today")
     if t0:                                             # 오전 9시(KST)부터 누적, 매일 9시에 리셋
-        head.append(f"📅 09시~ {t0['chg']:+.2f}% · 시 {fp(t0['open'])} → 현 {fp(t0['last'])}")
-        head.append(f"고 {fp(t0['high'])} · 저 {fp(t0['low'])} · VWAP {fp(t0['vwap'])} · 거래량 {fv(t0['vol'])}")
+        head.append(esc(f"📅 09시~ {t0['chg']:+.{d}f}% ({fp(t0['open'], d)}→{fp(t0['last'], d)})"))
+        head.append(esc(f"고{fp(t0['high'], d)} 저{fp(t0['low'], d)} VWAP{fp(t0['vwap'], d)} 거래량{fv(t0['vol'], d)}"))
     final = f"종합(15m·1h·4h): {ICON[r['overall']]}"
-    return "\n".join(esc(x) for x in head) + "\n<pre>" + esc(table(r)) + "</pre>\n" + esc(final)
+    return "\n".join(head) + "\n<pre>" + esc(table(r)) + "</pre>\n" + esc(final)
 
 
 # ───────── 모바일 화면 (docs/index.html) ─────────
@@ -391,8 +400,10 @@ h1{margin:0;font-size:30px}.mut{color:var(--mut);font-size:12px}
 <script>
 const V={BUY:["🟢 매수","var(--g)"],SELL:["🔴 매도","var(--r)"],NEUTRAL:["⚪ 중립","#8b949e"],MIXED:["⚪ 혼조","#8b949e"]};
 const SG={BUY:"매수",SELL:"매도",NEUTRAL:"—",MIXED:"—"};
-const fp=p=>p==null?"-":Number(p).toFixed(2);
-const fv=v=>v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(2)+"K":Number(v).toFixed(2);
+let DEC=2;
+const fp=p=>p==null?"-":Number(p).toFixed(DEC);
+const f0=p=>p==null?"-":Math.round(p);
+const fv=v=>v>=1e6?(v/1e6).toFixed(DEC)+"M":v>=1e3?(v/1e3).toFixed(DEC)+"K":Number(v).toFixed(DEC);
 const spark=(s,up,v)=>{if(!s||s.length<2)return"";const all=v?s.concat(v):s,lo=Math.min(...all),hi=Math.max(...all),W=300,H=60,r=(hi-lo)||1;
   const pl=(arr,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}"${dash?' stroke-dasharray="4 3"':''} points="${arr.map((y,i)=>`${(i/(arr.length-1)*W).toFixed(1)},${(H-(y-lo)/r*H).toFixed(1)}`).join(" ")}"/>`;
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:60px;margin:8px 0">${v?pl(v,"#d29922",1.5,true):""}${pl(s,up?"#3fb950":"#f85149",2,false)}</svg>`};
@@ -400,6 +411,7 @@ const bar=v=>`<div class="bar"><b style="left:30%"></b><b style="left:70%"></b><
 let D=null,sel=0;
 function render(){
   const app=document.getElementById("app"),a=D.assets[sel],o=V[a.overall];
+  DEC=a.dec??2;
   const hs=D.history.filter(h=>!h.name||h.name===a.name);
   app.innerHTML=`
   <div class="tabs">${D.assets.length<2?"":D.assets.map((x,i)=>`<button class="${i==sel?"on":""}" onclick="sel=${i};render()">${x.name}</button>`).join("")}</div>
@@ -414,11 +426,11 @@ function render(){
     ${a.today.vwap!=null?`<div class="row"><span class="mut">VWAP (9시~, 점선)</span><b>${fp(a.today.vwap)} <small style="color:${a.today.vwap_dev>=0?"var(--g)":"var(--r)"}">현재가 ${a.today.vwap_dev>=0?"+":""}${fp(a.today.vwap_dev)}%</small></b></div>`:""}
     <div class="row"><span class="mut">누적 거래량</span><b>${fv(a.today.vol)}</b></div></div>`:""}
   <div class="card"><div style="overflow-x:auto"><table class="tb"><tr><th>봉</th><th>신호</th><th>RSI</th><th>VWMA</th><th>지지</th><th>저항</th><th>%B</th><th>상단</th><th>하단</th></tr>
-  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${fp(t.rsi)}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}</td><td>${fp(t.res)}</td><td>${fp(t.pb)}</td><td>${fp(t.bb_up)}</td><td>${fp(t.bb_lo)}</td></tr>`).join("")}</table></div></div>
+  ${a.tf.map(t=>`<tr><td><b>${t.name}</b>${t.ref?"<small>참고</small>":""}</td><td style="color:${V[t.verdict][1]}">${SG[t.verdict]}</td><td>${f0(t.rsi)}</td><td>${fp(t.vwma)}<small style="color:${t.vw_pos=="+"?"#3fb950":"#f85149"}">${t.vw_pos=="+"?"▲":"▼"}</small></td><td>${fp(t.sup)}</td><td>${fp(t.res)}</td><td>${f0(t.pb)}</td><td>${fp(t.bb_up)}</td><td>${fp(t.bb_lo)}</td></tr>`).join("")}</table></div></div>
   ${a.tf.some(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류"))?`<div class="card">${a.tf.filter(t=>t.verdict!="NEUTRAL"||t.reason.includes("보류")).map(t=>`<div style="font-size:13px;margin:4px 0">${V[t.verdict][0]} <b>${t.name}</b> ${t.reason}</div>`).join("")}</div>`:""}
   <div class="card"><div class="row"><b>시간별 가격 기록 <span class="mut" style="font-weight:400">(1시간봉 마감 기준)</span></b><a href="prices_${a.name}.csv" style="color:#58a6ff;font-size:12px">CSV</a></div>
   <table class="tb"><tr><th>시각(KST)</th><th>종가</th><th>시간 변동</th><th>거래량</th></tr>
-  ${(HR[a.name]||[]).slice(-24).reverse().map(r=>{const o=+r[1],c=+r[4],q=(c/o-1)*100;return `<tr><td>${r[0].slice(5)}</td><td>${fp(c)}</td><td style="color:${q>=0?"var(--g)":"var(--r)"}">${q>=0?"+":""}${q.toFixed(2)}%</td><td>${fv(+r[5])}</td></tr>`}).join("")||'<tr><td colspan="4" class="mut">기록 없음</td></tr>'}</table>
+  ${(HR[a.name]||[]).slice(-24).reverse().map(r=>{const o=+r[1],c=+r[4],q=(c/o-1)*100;return `<tr><td>${r[0].slice(5)}</td><td>${fp(c)}</td><td style="color:${q>=0?"var(--g)":"var(--r)"}">${q>=0?"+":""}${q.toFixed(DEC)}%</td><td>${fv(+r[5])}</td></tr>`}).join("")||'<tr><td colspan="4" class="mut">기록 없음</td></tr>'}</table>
   <div class="mut" style="margin-top:6px">시각은 1시간봉 시작 시각(KST), 종가는 그 시간 끝 가격 · 최근 24건 표시</div></div>
   <div class="card"><details><summary style="font-weight:700">최근 리포트</summary>${hs.length?hs.map(h=>`<div class="msg"><span class="mut">${h.t}</span>\n${h.msg}</div>`).join(""):'<div class="mut" style="padding-top:8px">아직 없음</div>'}</details></div>`;
 }
